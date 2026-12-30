@@ -605,7 +605,7 @@ static BOOL annot_holds(BOOL inside, BOOL held, NSPoint rest, NSPoint at) {
 - (NSPoint)canvasPoint:(NSPoint)loc;
 - (void)updatePointerDraw;
 - (void)pointerMoved;
-- (void)emitPassthroughClick;
+- (void)emitPassthroughClick:(NSEvent *)e;
 - (void)normPoint:(NSPoint)p x:(long long *)ox y:(long long *)oy;
 - (NSString *)serializeStroke:(HexAnnotStroke *)s;
 - (void)beginStrokeAt:(NSPoint)p fromPointer:(BOOL)fromPtr laser:(BOOL)laser;

@@ -1,0 +1,47 @@
+/// Draws the marked images of a capture while it is still going, so that Stop only has to draw what
+/// changed since. The images wait next to their stills (see annot_media_batch.h). Best effort: one that
+/// is missing or out of date is drawn after Stop as usual.
+namespace hex
+
+/// Names whichever batch is being drawn ahead (HEX_ANNOT_AHEAD_TOKEN).
+priv const ANNOT_AHEAD_TOKEN: u64 = 18_446_744_073_709_551_615
+/// The crop of an image counts the clicks up to 1.5 s after its mark.
+priv const ANNOT_AHEAD_SETTLE_MS: u64 = 1_600
+/// Planning goes through every mark so far, so it does not run for each one of a quick series. After Stop
+/// there is one plan left to make, and little time.
+priv const ANNOT_AHEAD_EVERY_NS: u64 = 2_000_000_000
+priv const ANNOT_AHEAD_LAST_NS: u64 = 100_000_000
+
+/// What to draw of the capture so far, or "" when nothing is due. Notes what it covers.
+priv fn annot_ahead_spec(mut rt: LiveAnnotRuntime, now_ns: u64) -> str needs { std.sys.Fs } {
+    let rows = rt.strokes_tsv.len()
+    let stopped = rt.clock.cap_stop_ns != 0
+    let every = if stopped { ANNOT_AHEAD_LAST_NS } else { ANNOT_AHEAD_EVERY_NS }
+    if rows == rt.clock.ahead_rows || now_ns < rt.clock.ahead_ns + every { return "" }
+    rt.clock.ahead_ns = now_ns
+    let end_ns = if stopped { rt.clock.cap_stop_ns } else { now_ns }
+    let end_ms = if end_ns > rt.clock.cap_start_ns { (end_ns - rt.clock.cap_start_ns) / 1_000_000 } else { 0 }
+    // Nothing is added after Stop, so everything has settled.
+    let settled_ms = if stopped { end_ms + ANNOT_AHEAD_SETTLE_MS } else if end_ms > ANNOT_AHEAD_SETTLE_MS { end_ms - ANNOT_AHEAD_SETTLE_MS } else { 0 }
+    let stills = annot_list_stills(rt.bundle_dir)
+    if stills.len() == 0 { return "" }
+    let plan = annot_build_pipeline_plan(AnnotPlanInput {
+        id: rt.id.clone(), created_at_ms: rt.created_at_ms, duration_ms: end_ms, frame_w: rt.frame_w, frame_h: rt.frame_h,
+        transcript: "", app_name: "", window_title: "", page_url: "", strokes_tsv: rt.strokes_tsv.clone(), bundle_dir: rt.bundle_dir.clone(),
+    })
+    let spec = annot_format_batch_spec(plan, rt.bundle_dir, 0, ANNOT_DEFAULT_FRAME_W, stills.view_of(), .Some(settled_ms))
+    let last = plan.jobs.len()
+    if last == 0 || plan.jobs[last - 1].seek_ms <= settled_ms { rt.clock.ahead_rows = rows }
+    if spec.kf_indices.len() == 0 { "" } else { spec.tsv }
+}
+
+priv fn aact_step_ahead(mut app: LiveRuntime, now_ns: u64) needs { hex_host.StatusHost, std.sys.Fs } {
+    // Only the Mac recorder keeps stills.
+    if !std.os.macos() { return }
+    let before = app.annot.clock.ahead_rows
+    let spec = annot_ahead_spec(mut app.annot, now_ns)
+    if spec.len() == 0 { return }
+    let tok = host_annot_batch_submit(HostAnnotBatchRequest { video_path: app.annot.video_path.clone(), spec_tsv: spec, sheet_png: "", title: "" })
+    // The last one is still drawing: ask again later.
+    if tok == 0 { app.annot.clock.ahead_rows = before }
+}

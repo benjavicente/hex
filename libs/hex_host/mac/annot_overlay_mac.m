@@ -327,7 +327,7 @@ static void annot_push_result_action(uint64_t a) {
         return NO;
     case NSEventTypeLeftMouseDown:
         if (!global && [self overCapsule]) return NO;
-        [self emitPassthroughClick];
+        [self emitPassthroughClick:e];
         return NO;
     default:
         return NO;
@@ -420,11 +420,15 @@ static void annot_push_result_action(uint64_t a) {
         [self addPoint:p];
     }
 }
-- (void)emitPassthroughClick {
+- (void)emitPassthroughClick:(NSEvent *)e {
     if (canvasOnly || !recActive || penToggle || holdDraw || ptrArmed) return;
-    NSPoint p = [self canvasPoint:[NSEvent mouseLocation]];
+    // When and where the click happened: a busy main thread hears about it later, on a changed screen.
+    NSPoint at = e.window ? [e.window convertPointToScreen:e.locationInWindow] : e.locationInWindow;
+    NSPoint p = [self canvasPoint:at];
     if (!NSPointInRect(p, targetRect)) return;
-    unsigned long long t = (unsigned long long)(annot_now_ms() - capStart);
+    uint64_t now = annot_now_ms(), when = (uint64_t)(e.timestamp * 1000.0);
+    if (when < capStart || when > now) when = now;
+    unsigned long long t = when - capStart;
     long long nx = 0, ny = 0;
     [self normPoint:p x:&nx y:&ny];
     NSString *row = [NSString stringWithFormat:@"%llu\t%llu\t%lld\t%lld\tclick\t#FF3B30\t0.0\t%lld,%lld,0\n", t, t, targetFW, targetFH, nx, ny];

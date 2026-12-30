@@ -193,11 +193,15 @@ static inline int hex_ctw_finish(const char *final_path, bool save, double stop_
 @public
     atomic_bool _accepting;
     uint64_t _startReqMs;
+    NSString *_stillsDir; // nil unless this recording keeps stills
 #ifdef HEX_TEST_SCREEN_REC
 @public
 #else
 @private
 #endif
+    id _stillFrame; // the CVPixelBuffer on screen
+    atomic_int _stillsPending;
+    dispatch_group_t _stillsGroup; // every still asked for and not yet written
     NSMutableArray<NSData *> *_pauses;
     double _pauseStart;
     double _stopHostSec;
@@ -249,6 +253,7 @@ static inline int hex_ctw_finish(const char *final_path, bool save, double stop_
 - (void)removeTemp;
 - (BOOL)isCancelledLockedCheck:(uint64_t *)outState isOwner:(BOOL *)outOwner;
 - (void)completeOnCtrlWithState:(uint64_t)finalState;
+- (void)publishOnCtrlWithState:(uint64_t)finalState;
 - (void)abortStartupWithFailed:(BOOL)failed;
 - (BOOL)stillStartingOwner;
 - (void)handleStartCompletion:(NSError *)error;
@@ -282,6 +287,8 @@ static inline int hex_ctw_finish(const char *final_path, bool save, double stop_
     atomic_init(&_stopInitiated, false);
     atomic_init(&_finishScheduled, false);
     atomic_init(&_finishWritingInFlight, false);
+    atomic_init(&_stillsPending, 0);
+    _stillsGroup = dispatch_group_create();
     _pauses = [NSMutableArray array]; _pauseStart = -1.0; _stopHostSec = -1.0;
     _sessionStartPTS = kCMTimeZero; _lastPTS = kCMTimeZero;
     _lastVideoPTS = kCMTimeInvalid; _lastSysPTS = kCMTimeInvalid; _lastMicPTS = kCMTimeInvalid;
@@ -324,6 +331,12 @@ static inline int hex_ctw_finish(const char *final_path, bool save, double stop_
     [self detachStreamOutputs:_stream];
     _stream = nil;
     [self releaseWriterAndRemoveTempOnCtrl];
+    // The caller may delete the stills once this recording is over, so none may still be on its way.
+    if (dispatch_group_wait(_stillsGroup, DISPATCH_TIME_NOW) == 0) { [self publishOnCtrlWithState:finalState]; return; }
+    HexScreenRecorder *keep = self;
+    dispatch_group_notify(_stillsGroup, hex_ctrl_queue(), ^{ @autoreleasepool { [keep publishOnCtrlWithState:finalState]; } });
+}
+- (void)publishOnCtrlWithState:(uint64_t)finalState {
     BOOL wasOwner = NO;
     pthread_mutex_lock(&g_rec_mu);
     if (g_rec == self) {
@@ -488,6 +501,7 @@ static inline int hex_ctw_finish(const char *final_path, bool save, double stop_
 }
 @end
 
+#import "screen_rec_stills.h"
 #import "screen_rec_stream.h"
 
 uint64_t hex_mac_screen_rec_start(uint64_t mode, uint64_t display_or_wid, double x, double y, double w, double h,
@@ -544,6 +558,8 @@ uint64_t hex_mac_screen_rec_start(uint64_t mode, uint64_t display_or_wid, double
         }
         hex_rec_clear_error_locked();
         rec->_startReqMs = hex_now_ms();
+        if (g_stills_dir[0] != '\0') rec->_stillsDir = [NSString stringWithUTF8String:g_stills_dir];
+        g_stills_dir[0] = '\0';
         g_rec = rec;
         g_cancel_latched = NO;
         g_committing = NO;

@@ -13,7 +13,7 @@ shot_headers := $(addprefix $(mac)/shot_editor_,types.h arrow.h render.h toolbar
 archives := $(addprefix $(vendor)/lib/lib,transcribe.a ggml.a ggml-cpu.a ggml-metal.a ggml-base.a)
 
 .PHONY: test
-test: $(cache)/host_mac_tests $(cache)/parity_host_tests $(cache)/ax_url_tests $(cache)/glass_kit_tests $(cache)/shot_editor_tests $(cache)/picker_options_tests $(cache)/rec_hud_tests $(cache)/rec_hud_placement_tests $(cache)/annot_overlay_tests $(cache)/meeting_capsule_tests $(cache)/slack_speakers_tests $(cache)/paste_picker_tests $(cache)/thumb_stack_tests $(cache)/thumb_display_tests $(cache)/shot_pin_tests $(cache)/rec_editor_tests $(cache)/download_host_tests $(cache)/updater_host_tests $(cache)/perf_host_tests $(cache)/jsc_host_tests $(cache)/playback_media_tests $(cache)/screen_ocr_tests $(cache)/screen_rec_tests $(cache)/rec_export_tests $(cache)/screen_capture_tests $(cache)/symbolic_hotkeys_tests
+test: $(cache)/host_mac_tests $(cache)/parity_host_tests $(cache)/ax_url_tests $(cache)/glass_kit_tests $(cache)/shot_editor_tests $(cache)/picker_options_tests $(cache)/rec_hud_tests $(cache)/rec_hud_placement_tests $(cache)/annot_overlay_tests $(cache)/meeting_capsule_tests $(cache)/slack_speakers_tests $(cache)/paste_picker_tests $(cache)/thumb_stack_tests $(cache)/thumb_display_tests $(cache)/shot_pin_tests $(cache)/rec_editor_tests $(cache)/download_host_tests $(cache)/updater_host_tests $(cache)/perf_host_tests $(cache)/jsc_host_tests $(cache)/playback_media_tests $(cache)/screen_ocr_tests $(cache)/screen_rec_tests $(cache)/rec_export_tests $(cache)/screen_capture_tests $(cache)/symbolic_hotkeys_tests $(cache)/screen_rec_stills_tests
 	@test -f $(dsp_dylib) || ./scripts/build.sh --cdylib --fast
 	BLOOD_HEX_DSP_DYLIB=$(dsp_dylib) BLOOD_HEX_DECODER=blood-i8 $(cache)/host_mac_tests
 	BLOOD_HEX_DSP_DYLIB=$(dsp_dylib) BLOOD_HEX_DECODER=blood-i8 BLOOD_HEX_NO_SME2=1 $(cache)/host_mac_tests
@@ -42,6 +42,7 @@ test: $(cache)/host_mac_tests $(cache)/parity_host_tests $(cache)/ax_url_tests $
 	$(cache)/rec_export_tests
 	$(cache)/screen_capture_tests
 	$(cache)/symbolic_hotkeys_tests
+	$(cache)/screen_rec_stills_tests
 
 $(cache)/host_mac_tests: $(objects) $(archives)
 	clang $(san) $^ -lc++ -framework Accelerate -framework Foundation -framework Metal -framework CoreML -o $@
@@ -79,6 +80,9 @@ $(cache)/playback_media_tests: $(mac)/tests/playback_media_tests.m $(mac)/playba
 $(cache)/rec_export_tests: $(mac)/tests/rec_export_tests.m $(mac)/tests/rec_export_layers_tests.h $(mac)/rec_editor_media.h $(mac)/rec_editor_effects.h $(mac)/rec_editor_layers.h $(mac)/rec_partial_path.h $(mac)/cam_pip_mac.m $(mac)/cam_track_writer.h $(mac)/rec_layer_types.h $(glass) $(mac)/hex_host.h | $(cache)
 	clang $(flags) -mmacosx-version-min=15.0 $(mac)/tests/rec_export_tests.m -framework AppKit -framework AVFoundation -framework CoreGraphics -framework CoreMedia -framework CoreText -framework CoreVideo -framework Foundation -framework QuartzCore -o $@
 
+$(cache)/screen_rec_stills_tests: $(mac)/tests/screen_rec_stills_tests.m $(mac)/screen_rec_mac.m $(mac)/screen_rec_stills.h $(mac)/screen_rec_audio_level.h $(mac)/screen_rec_stream.h $(mac)/screen_rec_effects.h $(mac)/screen_self_filter.h $(mac)/overlay_sharing_mac.m $(mac)/hex_host.h $(cache)/runtime_mac.o | $(cache)
+	clang $(flags) -mmacosx-version-min=15.0 $(mac)/tests/screen_rec_stills_tests.m $(mac)/overlay_sharing_mac.m $(cache)/runtime_mac.o -framework AppKit -framework AVFoundation -framework Carbon -framework CoreAudio -framework CoreGraphics -framework CoreImage -framework CoreMedia -framework CoreText -framework CoreVideo -framework Foundation -framework ImageIO -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement -framework UniformTypeIdentifiers -o $@
+
 $(cache)/slack_speakers_tests: $(mac)/tests/slack_speakers_tests.m $(mac)/slack_speakers_mac.m $(mac)/hex_host.h | $(cache)
 	clang $(flags) $(mac)/tests/slack_speakers_tests.m -framework AppKit -framework ApplicationServices -framework Foundation -o $@
 
@@ -109,8 +113,8 @@ $(cache)/updater_host_tests: $(mac)/tests/updater_host_tests.m $(mac)/runtime_ma
 $(cache)/jsc_host_tests: $(mac)/tests/jsc_host_tests.m $(mac)/jsc_mac.m $(mac)/jsc_runtime_js.h $(mac)/jsc_trust_io.h $(mac)/hex_host.h | $(cache)
 	clang $(flags) -mmacosx-version-min=15.0 $(mac)/tests/jsc_host_tests.m $(mac)/jsc_mac.m -framework Foundation -framework JavaScriptCore -o $@
 
-$(cache)/screen_rec_tests: $(mac)/tests/screen_rec_tests.m $(mac)/tests/screen_rec_layers_tests.h $(mac)/tests/rec_area_frame_tests.h $(mac)/screen_rec_mac.m $(mac)/rec_area_frame.h $(mac)/screen_rec_audio_level.h $(mac)/screen_rec_stream.h $(mac)/screen_rec_effects.h $(mac)/rec_layer_types.h $(mac)/rec_partial_path.h $(mac)/screen_self_filter.h $(mac)/overlay_sharing_mac.m $(mac)/hex_host.h $(glass) | $(cache)
-	clang $(flags) -mmacosx-version-min=15.0 $(mac)/tests/screen_rec_tests.m $(mac)/overlay_sharing_mac.m -framework AppKit -framework AVFoundation -framework Carbon -framework CoreAudio -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework Foundation -framework ScreenCaptureKit -o $@
+$(cache)/screen_rec_tests: $(mac)/tests/screen_rec_tests.m $(mac)/tests/screen_rec_layers_tests.h $(mac)/tests/rec_area_frame_tests.h $(mac)/screen_rec_mac.m $(mac)/rec_area_frame.h $(mac)/screen_rec_audio_level.h $(mac)/screen_rec_stills.h $(mac)/screen_rec_stream.h $(mac)/screen_rec_effects.h $(mac)/rec_layer_types.h $(mac)/rec_partial_path.h $(mac)/screen_self_filter.h $(mac)/overlay_sharing_mac.m $(mac)/hex_host.h $(glass) | $(cache)
+	clang $(flags) -mmacosx-version-min=15.0 $(mac)/tests/screen_rec_tests.m $(mac)/overlay_sharing_mac.m -framework AppKit -framework AVFoundation -framework Carbon -framework CoreAudio -framework CoreGraphics -framework CoreMedia -framework CoreVideo -framework Foundation -framework ImageIO -framework ScreenCaptureKit -framework UniformTypeIdentifiers -o $@
 
 $(cache)/symbolic_hotkeys_tests: $(mac)/tests/symbolic_hotkeys_tests.m $(mac)/symbolic_hotkeys_mac.m $(mac)/hex_host.h | $(cache)
 	clang $(flags) -mmacosx-version-min=15.0 -DHEX_SHK_TEST_ONLY $(mac)/tests/symbolic_hotkeys_tests.m -framework Foundation -o $@

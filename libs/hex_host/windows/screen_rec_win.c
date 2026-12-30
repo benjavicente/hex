@@ -789,4 +789,7 @@ uint64_t hex_mac_screen_rec_set_mic_uid(const uint8_t *uid, uint64_t len) {
     return 1u;
 }
 
+// Stills are kept on macOS only; Windows decodes them from the finished recording.
+uint64_t hex_mac_screen_rec_set_stills_dir(const uint8_t *dir, uint64_t len) { (void)dir; (void)len; return 0u; }
+uint64_t hex_mac_screen_rec_keep_still(uint64_t still_id) { (void)still_id; return 0u; }
 uint64_t hex_mac_screen_rec_video_offset_ms(void) { return atomic_load_explicit(&g_video_offset_ms, memory_order_acquire); }

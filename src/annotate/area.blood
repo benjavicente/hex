@@ -36,12 +36,13 @@ priv fn aact_start_live_annotate(mut app: LiveRuntime, mode: u64, display_id: u6
     aact_clear_result(mut app.annot)
     host_screen_rec_set_effects_flags(0u64)
     host_screen_rec_set_mic_uid(app.audio.device_uid)
+    // The overlay's clock starts as it opens, so the capture's starts right before.
+    let cap_start_ns = host_now_ns()
     // Open overlay first (start_passthrough | hide_from_recording) before starting ScreenCaptureKit.
     if !host_annot_overlay_open_flags(x, y, w, h, 3u64) {
         aact_report_error(mut app, "Could not open annotation overlay.", true)
         return false
     }
-    let cap_start_ns = host_now_ns()
     let root = capture_default_dir(capture_root_dir(app.capture), .Annotation)
     if !(try std.sys.Fs.make_dir_all(root)).is_ok() {
         host_annot_overlay_close()
@@ -67,9 +68,11 @@ priv fn aact_start_live_annotate(mut app: LiveRuntime, mode: u64, display_id: u6
     let vpath = "${bdir}/recording.mp4"
     let rec_opts = HostScreenRecOptions { fps: app.capture.settings.frame_rate, codec_hevc: app.capture.settings.record_codec is .Hevc, max_height: app.capture.settings.max_resolution, scale_1x: app.capture.settings.scale_1x, cap_sys: false, cap_mic: app.capture.settings.record_mic }
     let (rx, ry, rw, rh): (f64, f64, f64, f64) = if mode == 2u64 { (x, y, w, h) } else { (0.0, 0.0, 0.0, 0.0) }
+    if (try std.sys.Fs.make_dir_all(annot_stills_dir(bdir))).is_ok() { host_screen_rec_set_stills_dir(annot_stills_dir(bdir)) }
     let rec_start_ns = host_now_ns()
     let rec_ok = host_screen_rec_start(mode, display_id, rx, ry, rw, rh, rec_opts, vpath)
     if !rec_ok {
+        host_screen_rec_set_stills_dir("")
         host_annot_overlay_close()
         aact_remove_dir_safe(bdir)
         let err = host_screen_rec_last_error()
@@ -82,6 +85,7 @@ priv fn aact_start_live_annotate(mut app: LiveRuntime, mode: u64, display_id: u6
     app.annot.id = id
     app.annot.bundle_dir = bdir
     app.annot.video_path = vpath
+    app.annot.audio.path = path_join(app.annot.bundle_dir, ANNOT_PARTIAL_AUDIO_FILE)
     app.annot.created_at_ms = now_ms
     app.annot.clock.cap_start_ns = cap_start_ns
     app.annot.clock.rec_start_lag_ms = if rec_start_ns > cap_start_ns { (rec_start_ns - cap_start_ns) / 1_000_000 } else { 0 }

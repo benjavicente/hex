@@ -227,6 +227,8 @@ pub extern service StatusHost {
     fn screen_rec_set_mic_uid(uid: [u8]) -> u64 = "hex_mac_screen_rec_set_mic_uid"
     fn screen_rec_set_quality(quality: u64) -> u64 = "hex_mac_screen_rec_set_quality"
     fn screen_rec_video_offset_ms() -> u64 = "hex_mac_screen_rec_video_offset_ms"
+    fn screen_rec_set_stills_dir(dir: [u8]) -> u64 = "hex_mac_screen_rec_set_stills_dir"
+    fn screen_rec_keep_still(still_id: u64) -> u64 = "hex_mac_screen_rec_keep_still"
     fn cursor_display_rect(mut out_did: [u64], mut out_xywh: [f64]) -> u64 = "hex_mac_cursor_display_rect"
     fn display_rect(did: u64, mut out_xywh: [f64]) -> u64 = "hex_mac_display_rect"
     fn thumb_push(path: [u8], kind: u64, corner: u64) -> u64 = "hex_mac_thumb_push"

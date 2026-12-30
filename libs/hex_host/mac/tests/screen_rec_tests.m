@@ -15,6 +15,10 @@ static _Atomic uint32_t g_wake_count = 0;
 void hex_mac_wake_ui(void) {
     atomic_fetch_add(&g_wake_count, 1u);
 }
+uint64_t hex_mac_write_file_atomic(const uint8_t *path, uint64_t path_len, const uint8_t *data, uint64_t data_len, uint64_t max_bytes, uint64_t follow_parent) {
+    (void)path; (void)path_len; (void)data; (void)data_len; (void)max_bytes; (void)follow_parent;
+    return 0u; // stills have their own tests
+}
 void hex_cam_pip_set_selection_rect(double x, double y, double w, double h) {
     (void)x; (void)y; (void)w; (void)h;
 }

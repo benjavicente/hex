@@ -288,6 +288,8 @@ uint64_t hex_mac_screen_rec_levels(float *out, uint64_t cap);
 uint64_t hex_mac_screen_rec_set_mic_uid(const uint8_t *uid, uint64_t len);
 uint64_t hex_mac_screen_rec_set_quality(uint64_t quality);
 uint64_t hex_mac_screen_rec_video_offset_ms(void);
+uint64_t hex_mac_screen_rec_set_stills_dir(const uint8_t *dir, uint64_t len);
+uint64_t hex_mac_screen_rec_keep_still(uint64_t still_id);
 uint64_t hex_mac_cursor_display_rect(uint64_t *out_did, uint64_t did_cap, double *out_xywh, uint64_t rect_cap);
 uint64_t hex_mac_display_rect(uint64_t did, double *out_xywh, uint64_t rect_cap);
 uint64_t hex_mac_thumb_push(const uint8_t *path, uint64_t path_len, uint64_t kind, uint64_t corner);
@@ -326,6 +328,8 @@ uint64_t hex_mac_annot_render_contact_sheet(uint64_t width, uint64_t height, con
 // Async native-resolution batch export (extract -> crop -> scale -> draw -> PNG + in-memory sheet).
 // poll: 0 pending, >0 bytes written (out[0]=sheet_ok, out[1..n]=frame_ok, consumes slot), -1 unknown/cancelled, -2 out_cap too small.
 // cancel mode: 0 keep until poll observes exit, 1 wait and reclaim, 2 detach and auto-reclaim.
+// A spec with an `A` row draws its frames next to their stills while recording, for a later batch to use; it is never
+// polled, one runs at a time (else 0), and token UINT64_MAX cancels it.
 uint64_t hex_mac_annot_batch_submit(const uint8_t *video_path, uint64_t vp_len, const uint8_t *spec_tsv, uint64_t spec_len, const uint8_t *sheet_png, uint64_t sp_len, const uint8_t *title, uint64_t title_len);
 int64_t  hex_mac_annot_batch_poll(uint64_t token, uint8_t *out, uint64_t out_cap);
 uint64_t hex_mac_annot_batch_cancel(uint64_t token, uint64_t mode);

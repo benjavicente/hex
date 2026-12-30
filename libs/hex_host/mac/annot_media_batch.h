@@ -3,11 +3,14 @@
 #define HEX_ANNOT_BATCH_SLOTS 4u
 #define HEX_ANNOT_BATCH_MAX_FRAMES 256u
 #define HEX_ANNOT_BATCH_MAX_RAW 4
+#define HEX_ANNOT_AHEAD_TOKEN UINT64_MAX // cancels the batch being drawn ahead, whatever its token
 
 @interface HexAnnotFrameSpec : NSObject
 @property (nonatomic, copy) NSString *label;
 @property (nonatomic, copy) NSString *outPath;
+@property (nonatomic, copy) NSString *stillPath; // the frame itself, kept while recording
 @property (nonatomic, assign) uint64_t seekMs;
+@property (nonatomic, copy) NSString *crop;
 @property (nonatomic, assign) double cx0, cy0, cx1, cy1;
 @property (nonatomic, strong) NSMutableString *strokes;
 @property (nonatomic, strong) NSMutableString *badges;
@@ -20,6 +23,7 @@
     uint64_t token, maxEdge, cellW, cellH, pad, headerH;
     NSString *videoPath, *sheetPath, *title;
     NSArray<HexAnnotFrameSpec *> *frames;
+    BOOL ahead; // drawn while recording: see hex_annot_ahead_draw
     atomic_bool cancelled;
     // Guarded by g_batch_mu:
     BOOL done, detached;
@@ -130,9 +134,124 @@ static BOOL hex_annot_write_batch_sheet(HexAnnotBatchJob *job) {
     CGImageRelease(outImg);
     return ok;
 }
+// Leaves the decoding to the draw: a crop of an image that is already decoded decodes all of it again.
+static CGImageRef hex_annot_load_still(NSString *path) {
+    CGImageSourceRef src = path.length ? CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL) : NULL;
+    if (!src) return NULL;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)@{ (id)kCGImageSourceShouldCache: @NO });
+    CFRelease(src);
+    return img;
+}
+// Draws frame `fi` over `raw`, which it consumes, and writes it.
+static void hex_annot_batch_render(HexAnnotBatchJob *job, NSUInteger fi, CGImageRef raw) {
+    HexAnnotFrameSpec *fs = job->frames[fi];
+    CGImageRef outImg = NULL;
+    if (!atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
+        outImg = hex_annot_render_cgimage(raw, job->maxEdge, YES, fs.cx0, fs.cy0, fs.cx1, fs.cy1, fs.strokes, fs.badges);
+    }
+    CGImageRelease(raw);
+    if (outImg && !atomic_load_explicit(&job->cancelled, memory_order_acquire) && hex_annot_write_png(outImg, fs.outPath) &&
+        !atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
+        CGImageRef th = job->sheetPath.length > 0 ? hex_annot_make_thumb(outImg, job->cellW, job->cellH) : NULL;
+        pthread_mutex_lock(&job->mu);
+        job->ok[fi] = 1;
+        if (job->thumbs[fi]) CGImageRelease(job->thumbs[fi]);
+        job->thumbs[fi] = th;
+        pthread_mutex_unlock(&job->mu);
+    }
+    if (outImg) CGImageRelease(outImg);
+}
+// Frames drawn while recording wait next to their still: the image, its thumbnail, and last a note of
+// everything they were drawn from. One is used only while that note matches, so a mark that was undone
+// or a crop that grew just means the frame is drawn again.
+static NSData *hex_annot_ahead_note(HexAnnotBatchJob *job, HexAnnotFrameSpec *fs) {
+    return [[NSString stringWithFormat:@"%llu %llu %llu\n%@\n%@\n%@", (unsigned long long)job->maxEdge, (unsigned long long)job->cellW,
+        (unsigned long long)job->cellH, fs.crop, fs.strokes, fs.badges] dataUsingEncoding:NSUTF8StringEncoding];
+}
+static BOOL hex_annot_ahead_ready(HexAnnotBatchJob *job, HexAnnotFrameSpec *fs) {
+    NSData *note = [NSData dataWithContentsOfFile:[fs.stillPath stringByAppendingString:@".note"]];
+    return note && [note isEqualToData:hex_annot_ahead_note(job, fs)];
+}
+static BOOL hex_annot_ahead_stop(HexAnnotBatchJob *job) { return atomic_load_explicit(&job->cancelled, memory_order_acquire); }
+// Looks at `cancelled` before each step: discarding a capture waits for the one it is in.
+static BOOL hex_annot_ahead_draw(HexAnnotBatchJob *job, HexAnnotFrameSpec *fs) {
+    if (hex_annot_ahead_ready(job, fs)) return YES;
+    NSString *notePath = [fs.stillPath stringByAppendingString:@".note"];
+    if (unlink(notePath.fileSystemRepresentation) != 0 && errno != ENOENT) return NO;
+    CGImageRef raw = hex_annot_load_still(fs.stillPath);
+    CGImageRef img = hex_annot_render_cgimage(raw, job->maxEdge, YES, fs.cx0, fs.cy0, fs.cx1, fs.cy1, fs.strokes, fs.badges);
+    if (raw) CGImageRelease(raw);
+    CGImageRef th = hex_annot_ahead_stop(job) ? NULL : hex_annot_make_thumb(img, job->cellW, job->cellH);
+    BOOL ok = img && th && hex_annot_write_png(img, [fs.stillPath stringByAppendingString:@".png"]) && !hex_annot_ahead_stop(job) &&
+        hex_annot_write_png(th, [fs.stillPath stringByAppendingString:@".thumb.png"]);
+    if (img) CGImageRelease(img);
+    if (th) CGImageRelease(th);
+    NSData *note = ok ? hex_annot_ahead_note(job, fs) : nil;
+    const char *np = notePath.fileSystemRepresentation;
+    return note && np && hex_mac_write_file_atomic((const uint8_t *)np, (uint64_t)strlen(np), (const uint8_t *)note.bytes, (uint64_t)note.length, 1u << 24, 1) != 0;
+}
+// Moves frame `fi` into place if it was drawn while recording.
+static BOOL hex_annot_ahead_take(HexAnnotBatchJob *job, NSUInteger fi) {
+    HexAnnotFrameSpec *fs = job->frames[fi];
+    if (!hex_annot_ahead_ready(job, fs)) return NO;
+    // Whatever the renderer would refuse to write over is left for it to refuse.
+    struct stat dst;
+    if (lstat(fs.outPath.fileSystemRepresentation, &dst) == 0 && !S_ISREG(dst.st_mode)) return NO;
+    CGImageRef th = hex_annot_load_png([fs.stillPath stringByAppendingString:@".thumb.png"]);
+    if (!th) return NO;
+    if (rename([fs.stillPath stringByAppendingString:@".png"].fileSystemRepresentation, fs.outPath.fileSystemRepresentation) != 0) {
+        CGImageRelease(th);
+        return NO;
+    }
+    pthread_mutex_lock(&job->mu);
+    job->ok[fi] = 1;
+    job->thumbs[fi] = th;
+    pthread_mutex_unlock(&job->mu);
+    return YES;
+}
+// Renders every frame whose still can be read and returns the rest, by index.
+static NSIndexSet *hex_annot_batch_render_stills(HexAnnotBatchJob *job) {
+    NSMutableIndexSet *rest = [NSMutableIndexSet indexSet];
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_semaphore_t slots = dispatch_semaphore_create(HEX_ANNOT_BATCH_MAX_RAW);
+    for (NSUInteger i = 0; i < job->count; i++) {
+        if (!job->frames[i].stillPath.length) { @synchronized(rest) { [rest addIndex:i]; } continue; }
+        dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+        dispatch_group_async(group, hex_annot_render_queue(), ^{
+            @autoreleasepool {
+                if (!atomic_load_explicit(&job->cancelled, memory_order_acquire) && !hex_annot_ahead_take(job, i)) {
+                    CGImageRef raw = hex_annot_load_still(job->frames[i].stillPath);
+                    if (raw) hex_annot_batch_render(job, i, raw);
+                    else { @synchronized(rest) { [rest addIndex:i]; } }
+                }
+                dispatch_semaphore_signal(slots);
+            }
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    return rest;
+}
+static void hex_annot_batch_finish_sheet(HexAnnotBatchJob *job) {
+    BOOL sok = hex_annot_write_batch_sheet(job);
+    for (NSUInteger i = 0; i < job->count; i++) {
+        if (job->thumbs[i]) { CGImageRelease(job->thumbs[i]); job->thumbs[i] = NULL; }
+    }
+    pthread_mutex_lock(&g_batch_mu);
+    job->sheetOk = sok ? 1u : 0u;
+    job->gen = nil;
+    pthread_mutex_unlock(&g_batch_mu);
+}
 static void hex_annot_batch_run(HexAnnotBatchJob *job) {
     @autoreleasepool {
-        if (!atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
+        for (HexAnnotFrameSpec *fs in job->ahead ? job->frames : @[]) {
+            @autoreleasepool { if (!atomic_load_explicit(&job->cancelled, memory_order_acquire) && fs.stillPath.length) (void)hex_annot_ahead_draw(job, fs); }
+        }
+        NSIndexSet *rest = job->ahead ? nil : hex_annot_batch_render_stills(job);
+        if (job->ahead) {
+            // Nothing to publish yet.
+        } else if (rest.count == 0 && !atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
+            hex_annot_batch_finish_sheet(job);
+        } else if (!atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:job->videoPath]
                                                     options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
             AVAssetImageGenerator *gen = asset ? [AVAssetImageGenerator assetImageGeneratorWithAsset:asset] : nil;
@@ -142,7 +261,7 @@ static void hex_annot_batch_run(HexAnnotBatchJob *job) {
                 gen.requestedTimeToleranceAfter = CMTimeMake(50, 1000);
                 gen.maximumSize = CGSizeZero; // Native resolution: crop first, then scale down.
                 NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *byTime = [NSMutableDictionary dictionary];
-                for (NSUInteger i = 0; i < job->count; i++) {
+                for (NSUInteger i = rest.firstIndex; i != NSNotFound; i = [rest indexGreaterThanIndex:i]) {
                     NSNumber *k = @(job->frames[i].seekMs);
                     NSMutableArray<NSNumber *> *arr = byTime[k];
                     if (!arr) { arr = [NSMutableArray array]; byTime[k] = arr; }
@@ -162,7 +281,6 @@ static void hex_annot_batch_run(HexAnnotBatchJob *job) {
                     dispatch_group_t rg = dispatch_group_create();
                     dispatch_semaphore_t rawSlots = dispatch_semaphore_create(HEX_ANNOT_BATCH_MAX_RAW);
                     dispatch_queue_t rq = hex_annot_render_queue();
-                    BOOL wantSheet = job->sheetPath.length > 0;
                     [gen generateCGImagesAsynchronouslyForTimes:times completionHandler:^(CMTime req, CGImageRef _Nullable img,
                         CMTime actual, AVAssetImageGeneratorResult res, NSError * _Nullable err) {
                         (void)actual; (void)err;
@@ -185,26 +303,8 @@ static void hex_annot_batch_run(HexAnnotBatchJob *job) {
                                 dispatch_semaphore_wait(rawSlots, DISPATCH_TIME_FOREVER);
                                 dispatch_async(rq, ^{
                                     @autoreleasepool {
-                                        HexAnnotFrameSpec *fs = job->frames[fi];
-                                        CGImageRef outImg = NULL;
-                                        if (!atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
-                                            outImg = hex_annot_render_cgimage(raw, job->maxEdge, YES,
-                                                fs.cx0, fs.cy0, fs.cx1, fs.cy1, fs.strokes, fs.badges);
-                                        }
-                                        CGImageRelease(raw);
+                                        hex_annot_batch_render(job, fi, raw);
                                         dispatch_semaphore_signal(rawSlots);
-                                        if (outImg && !atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
-                                            if (hex_annot_write_png(outImg, fs.outPath) &&
-                                                !atomic_load_explicit(&job->cancelled, memory_order_acquire)) {
-                                                CGImageRef th = wantSheet ? hex_annot_make_thumb(outImg, job->cellW, job->cellH) : NULL;
-                                                pthread_mutex_lock(&job->mu);
-                                                job->ok[fi] = 1;
-                                                if (job->thumbs[fi]) CGImageRelease(job->thumbs[fi]);
-                                                job->thumbs[fi] = th;
-                                                pthread_mutex_unlock(&job->mu);
-                                            }
-                                        }
-                                        if (outImg) CGImageRelease(outImg);
                                         dispatch_group_leave(rg);
                                     }
                                 });
@@ -220,14 +320,7 @@ static void hex_annot_batch_run(HexAnnotBatchJob *job) {
                         [gen cancelAllCGImageGeneration];
                     }
                     dispatch_group_wait(rg, DISPATCH_TIME_FOREVER);
-                    BOOL sok = hex_annot_write_batch_sheet(job);
-                    for (NSUInteger i = 0; i < job->count; i++) {
-                        if (job->thumbs[i]) { CGImageRelease(job->thumbs[i]); job->thumbs[i] = NULL; }
-                    }
-                    pthread_mutex_lock(&g_batch_mu);
-                    job->sheetOk = sok ? 1u : 0u;
-                    job->gen = nil;
-                    pthread_mutex_unlock(&g_batch_mu);
+                    hex_annot_batch_finish_sheet(job);
                 }
             }
         }
@@ -256,6 +349,7 @@ uint64_t hex_mac_annot_batch_submit(const uint8_t *video_path, uint64_t vp_len,
         uint64_t maxEdge = 1920, cellW = 560, cellH = 315, pad = 12, headerH = 48;
         NSMutableArray<HexAnnotFrameSpec *> *list = [NSMutableArray array];
         HexAnnotFrameSpec *cur = nil;
+        BOOL ahead = NO;
         for (NSString *raw in [spec componentsSeparatedByString:@"\n"]) {
             NSString *line = hex_annot_drop_cr(raw);
             if (line.length < 2 || [line characterAtIndex:1] != '\t') continue;
@@ -282,10 +376,15 @@ uint64_t hex_mac_annot_batch_submit(const uint8_t *video_path, uint64_t vp_len,
                 cur.seekMs = seekMs;
                 cur.cx0 = [f[2] doubleValue]; cur.cy0 = [f[3] doubleValue];
                 cur.cx1 = [f[4] doubleValue]; cur.cy1 = [f[5] doubleValue];
+                cur.crop = [[f subarrayWithRange:NSMakeRange(2, 4)] componentsJoinedByString:@"\t"];
                 cur.outPath = op;
                 cur.strokes = [NSMutableString string];
                 cur.badges = [NSMutableString string];
                 [list addObject:cur];
+            } else if (tag == 'A') {
+                ahead = YES;
+            } else if (tag == 'P' && cur) {
+                cur.stillPath = rest;
             } else if (tag == 'S' && cur) {
                 [cur.strokes appendString:rest]; [cur.strokes appendString:@"\n"];
             } else if (tag == 'B' && cur) {
@@ -295,19 +394,24 @@ uint64_t hex_mac_annot_batch_submit(const uint8_t *video_path, uint64_t vp_len,
         if (list.count == 0) return 0;
         HexAnnotBatchJob *job = [[HexAnnotBatchJob alloc] initWithFrames:list];
         if (!job) return 0;
+        job->ahead = ahead; job->detached = ahead;
         job->videoPath = vStr; job->sheetPath = sStr;
         job->title = hex_annot_nsstring(title, title_len, 240);
         job->maxEdge = maxEdge; job->cellW = cellW; job->cellH = cellH; job->pad = pad; job->headerH = headerH;
         pthread_mutex_lock(&g_batch_mu);
         int slot = -1;
         for (uint32_t i = 0; i < HEX_ANNOT_BATCH_SLOTS; i++) if (!g_batch_slots[i]) { slot = (int)i; break; }
+        // One batch ahead at a time: the caller asks again later.
+        for (uint32_t i = 0; ahead && i < HEX_ANNOT_BATCH_SLOTS; i++) if (g_batch_slots[i] && g_batch_slots[i]->ahead) slot = -1;
         if (slot < 0) { pthread_mutex_unlock(&g_batch_mu); return 0; }
         uint64_t tok = g_batch_next_tok++;
         if (tok == 0) tok = g_batch_next_tok++;
         job->token = tok;
         g_batch_slots[slot] = job;
         pthread_mutex_unlock(&g_batch_mu);
-        dispatch_async(hex_annot_batch_queue(), ^{ hex_annot_batch_run(job); });
+        // The same serial queue, so a batch never reads what the one ahead is still writing.
+        dispatch_async(hex_annot_batch_queue(), dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS,
+            ahead ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0, ^{ hex_annot_batch_run(job); }));
         return tok;
     }
 }
@@ -339,7 +443,7 @@ uint64_t hex_mac_annot_batch_cancel(uint64_t token, uint64_t mode) {
     pthread_mutex_lock(&g_batch_mu);
     int slot = -1;
     for (uint32_t i = 0; i < HEX_ANNOT_BATCH_SLOTS; i++) {
-        if (g_batch_slots[i] && g_batch_slots[i]->token == token) { slot = (int)i; break; }
+        if (g_batch_slots[i] && (g_batch_slots[i]->token == token || (token == HEX_ANNOT_AHEAD_TOKEN && g_batch_slots[i]->ahead))) { slot = (int)i; break; }
     }
     if (slot < 0) { pthread_mutex_unlock(&g_batch_mu); return 0; }
     HexAnnotBatchJob *job = g_batch_slots[slot];

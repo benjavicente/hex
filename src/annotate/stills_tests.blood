@@ -1,0 +1,47 @@
+/// Annotate stills tests: timing, matching, and cleanup. Nothing is recorded.
+namespace hex
+
+test "annot stills: a mark gets the frame on screen as it ends, never a later one" {
+    let row = "36976\t38093\t1440\t900\tfreehand\t#FF3B30\t4.5\t1,2,0"
+    assert annot_still_time(row, 38_097) == .Some(38_093)
+    assert annot_still_time(row, 38_143) == .Some(38_093)
+    // The overlay's clock may start a little before the capture's.
+    assert annot_still_time(row, 38_060) == .Some(38_093)
+    // The app was busy: the screen may have moved on, so the video is the truth.
+    assert annot_still_time(row, 38_144) is .None
+    assert annot_still_time("", 0) is .None && annot_still_time("5", 5) is .None && annot_still_time("1\t-4", 0) is .None
+}
+
+test "annot stills: every mark gets one, clicks only as many as could become images" {
+    let clock = AnnotAudioClock {}
+    let click: fn(u64) -> str = { t => "${t}\t${t}\t1440\t900\tclick\t#FF3B30\t0.0\t1,1,0\n" }
+    assert annot_stills_wanted("${click(1_000)}${click(1_010)}", 1_010, mut clock).view_of() == [1_000]
+    // A mark right after a click is kept, and does not count as one.
+    assert annot_stills_wanted("1100\t1200\t1440\t900\t0\t#FF3B30\t4.5\t1,1,0\n", 1_200, mut clock).view_of() == [1_200]
+    let kept: u64 = 1
+    for i in 0..600 {
+        let t: u64 = 2_000 + i * 1_000
+        kept += annot_stills_wanted(click(t), t, mut clock).len()
+    }
+    assert kept == ANNOT_MAX_KEYFRAMES && clock.click_stills == ANNOT_MAX_KEYFRAMES
+}
+
+test "annot stills: only stills are listed, matched by exact time, and removed with the scratch" {
+    provide { std.sys.MemFs } {
+        let bundle = "/cap/x.hexannotation"
+        std.sys.Fs.make_dir_all(annot_stills_dir(bundle))?
+        for name in ["1000.jpg", "3010.jpg", "a.jpg", ".jpg", "-5.jpg", "10.png"] {
+            std.sys.write_text(path_join(annot_stills_dir(bundle), name), "x")?
+        }
+        let stills = annot_list_stills(bundle)
+        assert stills.len() == 2
+        assert annot_still_at(bundle, stills.view_of(), 3_010) == "/cap/x.hexannotation/stills/3010.jpg"
+        assert annot_still_at(bundle, stills.view_of(), 3_011) == ""
+
+        annot_remove_stills("/cap")
+        assert std.sys.Fs.exists(annot_stills_dir(bundle))?
+        annot_remove_stills(bundle)
+        assert !std.sys.Fs.exists(annot_stills_dir(bundle))? && std.sys.Fs.exists(bundle)?
+        assert annot_list_stills(bundle).len() == 0
+    }
+}

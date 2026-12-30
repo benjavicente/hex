@@ -343,13 +343,17 @@ priv struct AnnotBatchSpec {
 
 /// Formats a tagged TSV batch spec (`H`, `F`, `S`, `B`) for `host_annot_batch_submit`,
 /// mapping each emitted `F` row back to its index in `plan.bundle.annotation.keyframes`.
+/// With `ahead_ms`, asks for the frames up to that time that have a still to be drawn while recording.
 priv fn annot_format_batch_spec(
     plan: AnnotExportBatch,
     bundle_dir: str,
     video_offset_ms: i64,
     max_edge: u64,
+    stills: [u64],
+    ahead_ms: Option<u64> = .None,
 ) -> AnnotBatchSpec {
     let tsv = "H\t${max_edge}\t${ANNOT_SHEET_CELL_W}\t${ANNOT_SHEET_CELL_H}\t${ANNOT_SHEET_PAD}\t${ANNOT_SHEET_HEADER}\n"
+    if ahead_ms is .Some(_) { tsv.push("A\t1\n") }
     let kf_indices: Vec<u64> = []
     let strokes = plan.bundle.annotation.strokes.view_of()
     let marks = plan.bundle.annotation.marks.view_of()
@@ -359,12 +363,15 @@ priv fn annot_format_batch_spec(
         if !annot_is_safe_rel_path(job.marked_rel) { continue }
         let marked_abs = "${bundle_dir}/${job.marked_rel}"
         if apip_has_tsv_ctrl(marked_abs) { continue }
+        let still = annot_still_at(bundle_dir, stills, job.seek_ms)
+        if ahead_ms is .Some(until) && (still.len() == 0 || job.seek_ms > until) { continue }
         let seek_ms = annot_video_seek_ms(job.seek_ms, video_offset_ms)
         let (cx0, cy0, cx1, cy1) = match job.crop {
             .Some(c) => (c.x0, c.y0, c.x1, c.y1)
             .None => (0.0f64, 0.0f64, 1.0f64, 1.0f64)
         }
         tsv.push("F\t${job.index}\t${seek_ms}\t${cx0}\t${cy0}\t${cx1}\t${cy1}\t${marked_abs}\n")
+        if still.len() > 0 { tsv.push("P\t${still}\n") }
         let st_tsv = annot_format_frame_strokes_tsv(strokes, marks, job.index, job.seek_ms)
         for line in st_tsv.lines() {
             if line.len() > 0 { tsv.push("S\t${line}\n") }
@@ -405,8 +412,6 @@ priv fn annot_retain_rendered_keyframes(mut plan: AnnotExportBatch, ok_mask: [bo
     plan.bundle.annotation.keyframes = move kept
 }
 
-priv const ANNOT_MAX_PCM_SAMPLES: u64 = 9_600_000
-priv const ANNOT_MAX_AUDIO_LEAD_MS: u64 = 600_000
 priv const ANNOT_QUIET_SEARCH_SAMPLES: u64 = 80_000
 priv const ANNOT_QUIET_SPAN_SAMPLES: u64 = 1_600
 priv const ANNOT_QUIET_HOP_SAMPLES: u64 = 160
@@ -416,78 +421,22 @@ priv struct AnnotAudioClock {
     cap_start_ns: u64 = 0
     cap_stop_ns: u64 = 0
     rec_start_lag_ms: u64 = 0
-    audio_started: bool = false
-    audio_start_offset_ms: u64 = 0
-    audio_stopped_at_ms: u64 = 0
-    audio_capped: bool = false
     asr_chunk_end: u64 = 0
+    /// End of the piece that has failed once, or 0. Its second try covers exactly the same audio.
+    asr_retry_end: u64 = 0
+    /// Spans that could not be transcribed, in samples.
+    asr_missing: Vec<(u64, u64)> = []
+    /// Pieces given up in a row while the worker did not answer.
+    asr_skips: u64 = 0
+    /// Stills kept for clicks so far, and the capture time of the last one.
+    click_stills: u64 = 0
+    click_still_ms: u64 = 0
+    /// How much of the overlay's rows the images drawn ahead cover, and when they were last planned.
+    ahead_rows: u64 = 0
+    ahead_ns: u64 = 0
     asr_segments: Vec<TranscriptSegment> = []
     asr_words: Vec<TranscriptWord> = []
     asr_estimated: bool = false
-}
-
-priv fn annot_push_audio_tap_capped(
-    mut clk: AnnotAudioClock,
-    mut pcm_16k: Vec<f32>,
-    tap: [f32],
-    now_ns: u64,
-    mic_open: bool,
-    max_samples: u64,
-) {
-    if clk.audio_capped { return }
-    if tap.len() == 0 {
-        if clk.audio_started && !mic_open && clk.audio_stopped_at_ms == 0 {
-            let end_ms = akf_sat_add(clk.audio_start_offset_ms, pcm_16k.len() / 16)
-            clk.audio_stopped_at_ms = if end_ms > 0 { end_ms } else { 1 }
-            clk.audio_capped = true
-        }
-        return
-    }
-    if !clk.audio_started {
-        clk.audio_started = true
-        let elapsed_ms = if clk.cap_start_ns > 0 && now_ns > clk.cap_start_ns {
-            (now_ns - clk.cap_start_ns) / 1_000_000
-        } else {
-            0
-        }
-        let buf_ms = tap.len() / 16
-        let raw_off = if elapsed_ms > buf_ms { elapsed_ms - buf_ms } else { 0 }
-        clk.audio_start_offset_ms = std.num.min(raw_off, ANNOT_MAX_AUDIO_LEAD_MS)
-    }
-    let rem = if max_samples > pcm_16k.len() { max_samples - pcm_16k.len() } else { 0 }
-    let take = if tap.len() < rem { tap.len() } else { rem }
-    for i in 0..take {
-        pcm_16k.push(tap[i])
-    }
-    if take < tap.len() || pcm_16k.len() >= max_samples {
-        clk.audio_capped = true
-        if clk.audio_stopped_at_ms == 0 {
-            let end_ms = akf_sat_add(clk.audio_start_offset_ms, pcm_16k.len() / 16)
-            clk.audio_stopped_at_ms = if end_ms > 0 { end_ms } else { 1 }
-        }
-    }
-}
-
-priv fn annot_push_audio_tap(
-    mut clk: AnnotAudioClock,
-    mut pcm_16k: Vec<f32>,
-    tap: [f32],
-    now_ns: u64,
-    mic_open: bool,
-) {
-    annot_push_audio_tap_capped(mut clk, mut pcm_16k, tap, now_ns, mic_open, ANNOT_MAX_PCM_SAMPLES)
-}
-
-/// Resolves `audio_stopped_at_ms` at finalize time, also catching a silent stall > 1.5 s before stop.
-priv fn annot_resolve_audio_stopped_ms(clk: AnnotAudioClock, pcm_len: u64, duration_ms: u64) -> u64 {
-    let stopped = clk.audio_stopped_at_ms
-    if stopped == 0 && clk.audio_started {
-        let end_ms = akf_sat_add(clk.audio_start_offset_ms, pcm_len / 16)
-        if duration_ms > akf_sat_add(end_ms, 1_500) {
-            stopped = if end_ms > 0 { end_ms } else { 1 }
-        }
-    }
-    if stopped > 0 && stopped < duration_ms { stopped } else { 0 }
 }
 
 /// Picks the end sample for the next 16 kHz ASR chunk at the midpoint of the quietest 100 ms
@@ -584,9 +533,9 @@ priv fn apip_push_mono_seg(mut segs: Vec<TranscriptSegment>, raw_t0: u64, raw_t1
     segs.push(TranscriptSegment { t0, t1, text: text.clone() })
 }
 
-/// Appends one offline ASR chunk onto the capture timeline (`base_ms = audio_start_offset_ms +
-/// sample_offset / 16`), using native words when present, else spreading words across returned
-/// segments (Whisper), else spreading across the chunk span (Qwen3/Cohere v1) with `estimated`.
+/// Appends one offline ASR chunk onto the capture timeline (`base_ms = sample_offset / 16`), using
+/// native words when present, else spreading words across returned segments (Whisper), else
+/// spreading across the chunk span (Qwen3/Cohere v1) with `estimated`.
 priv fn annot_append_timed_chunk(
     mut parts: Vec<str>,
     mut segments: Vec<TranscriptSegment>,
@@ -637,30 +586,4 @@ priv fn annot_append_timed_chunk(
         for w in sw { let _ = apip_push_mono_word(mut words, w.t0, w.t1, w.text) }
         estimated = true
     }
-}
-
-priv fn apip_put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
-    buf[off] = (v & 0xff).to_u8()
-    buf[off + 1] = ((v >> 8) & 0xff).to_u8()
-    buf[off + 2] = ((v >> 16) & 0xff).to_u8()
-    buf[off + 3] = ((v >> 24) & 0xff).to_u8()
-}
-
-/// Encodes 16 kHz mono PCM16 WAV with `lead_ms` of leading silence so `audio.wav` shares the
-/// capture clock with strokes and shifted word timestamps.
-priv fn annot_encode_wav_with_lead(samples: [f32], lead_ms: u64) -> Vec<u8> {
-    let body = wav_encode_pcm16(samples, 16_000u32)
-    let clamped_ms = std.num.min(lead_ms, ANNOT_MAX_AUDIO_LEAD_MS)
-    if clamped_ms == 0 || body.len() < 44 { return body }
-    let lead_bytes = clamped_ms * 16 * 2
-    let orig_data = body.len() - 44
-    if lead_bytes > 0xffff_ff00u64 - orig_data { return body }
-    let total_data = orig_data + lead_bytes
-    let out: Vec<u8> = Vec.with_capacity(44 + total_data)
-    for i in 0..44u64 { out.push(body[i]) }
-    apip_put_u32_le(mut out, 4, (36 + total_data).to_u32())
-    apip_put_u32_le(mut out, 40, total_data.to_u32())
-    for _ in 0..lead_bytes { out.push(0u8) }
-    for i in 44..body.len() { out.push(body[i]) }
-    out
 }
