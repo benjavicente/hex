@@ -82,6 +82,7 @@ priv fn aact_start_live_annotate(mut app: LiveRuntime, mode: u64, display_id: u6
     app.annot.id = id
     app.annot.bundle_dir = bdir
     app.annot.video_path = vpath
+    app.annot.audio.path = path_join(app.annot.bundle_dir, ANNOT_PARTIAL_AUDIO_FILE)
     app.annot.created_at_ms = now_ms
     app.annot.clock.cap_start_ns = cap_start_ns
     app.annot.clock.rec_start_lag_ms = if rec_start_ns > cap_start_ns { (rec_start_ns - cap_start_ns) / 1_000_000 } else { 0 }

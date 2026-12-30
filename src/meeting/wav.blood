@@ -184,27 +184,22 @@ priv struct DualTrackWriteResult {
     error: Option<str> = Option<str>.None
 }
 
-/// The on-disk header describes only samples already appended. A crash
-/// between the data and header writes leaves the previous prefix playable.
-/// Open separately for append and the header rewrite: O_APPEND ignores seek.
-priv fn checkpoint_wav(path: str, sr: u32, previous: u64, total: u64, pcm: [f32]) -> bool
+/// Appends `data` to the existing WAV at `path`, growing its data chunk from `previous` to `total`
+/// bytes (any difference beyond `data` becomes silence before it), then rewrites `header`. The
+/// on-disk header describes only bytes already appended: a crash between the data and header writes
+/// leaves the previous prefix playable. Opens separately for append and the header rewrite because
+/// O_APPEND ignores seek.
+priv fn wav_append_checkpoint(path: str, header: [u8], previous: u64, total: u64, data: [u8]) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
-    let .Ok(bytes) = meeting_wav_encode_float(pcm, sr) else { return false }
-    if previous == 0 {
-        let file = std.sys.Fs.open(path, .CreateNew)?
-        defer std.sys.close_quiet(move file)
-        let empty = meeting_wav_float_header(sr, 0)
-        std.sys.Fs.write_all(file, empty.view_of())?
-    }
     {
         let file = std.sys.Fs.open(path, .Append)?
         defer std.sys.close_quiet(move file)
-        let size = MEETING_WAV_HEADER_BYTES + 4 * previous
-        if std.sys.Fs.size(file)? != size || total < previous + pcm.len() { return false }
+        let size = header.len() + previous
+        if std.sys.Fs.size(file)? != size || total < previous + data.len() { return false }
         // A long sleep can account for hours of missing samples. Make
         // a sparse hole rather than materializing that silence in RAM.
-        let at = MEETING_WAV_HEADER_BYTES + 4 * (total - pcm.len())
+        let at = header.len() + total - data.len()
         if at != size {
             let sparse = try {
                 std.sys.Fs.truncate(file, at)?
@@ -227,14 +222,27 @@ priv fn checkpoint_wav(path: str, sr: u32, previous: u64, total: u64, pcm: [f32]
                 }
             }
         }
-        std.sys.Fs.write_all(file, bytes.view_of()[MEETING_WAV_HEADER_BYTES..bytes.len()])?
+        std.sys.Fs.write_all(file, data)?
     }
-    let header = meeting_wav_float_header(sr, total)
     let file = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.close_quiet(move file)
-    if std.sys.Fs.size(file)? != MEETING_WAV_HEADER_BYTES + 4 * total { return false }
-    std.sys.Fs.write_all(file, header.view_of())?
+    if std.sys.Fs.size(file)? != header.len() + total { return false }
+    std.sys.Fs.write_all(file, header)?
     true
+}
+
+priv fn checkpoint_wav(path: str, sr: u32, previous: u64, total: u64, pcm: [f32]) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let .Ok(bytes) = meeting_wav_encode_float(pcm, sr) else { return false }
+    if previous == 0 {
+        let file = std.sys.Fs.open(path, .CreateNew)?
+        defer std.sys.close_quiet(move file)
+        let empty = meeting_wav_float_header(sr, 0)
+        std.sys.Fs.write_all(file, empty.view_of())?
+    }
+    let header = meeting_wav_float_header(sr, total)
+    wav_append_checkpoint(path, header.view_of(), 4 * previous, 4 * total, bytes.view_of()[MEETING_WAV_HEADER_BYTES..bytes.len()])?
 }
 
 priv fn MeetingTrackAccumulator.checkpoint(mut tr: MeetingTrackAccumulator, dir: str) -> bool needs { std.sys.Fs } {

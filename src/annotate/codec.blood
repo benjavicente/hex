@@ -453,6 +453,7 @@ priv fn acod_parse_annotation(c: std.json.Cursor) -> Option<Annotation> {
             else if f.key_eq("audioStoppedAtMs") || f.key_eq("audio_stopped_at_ms") {
                 out.audio_stopped_at_ms = if f.value.kind()? is .Null { 0 } else { f.value.as_u64()? }
             }
+            else if f.key_eq("transcriptMissing") || f.key_eq("transcript_missing") { out.transcript_missing = acod_read_opt_string(f.value)? }
             else if f.key_eq("autocrop") {
                 if f.value.kind()? is .Null { out.autocrop = .None }
                 else if acod_parse_normbox(f.value) is .Some(v) { out.autocrop = .Some(v) }
@@ -648,6 +649,7 @@ priv fn acod_json_annotation(a: Annotation) -> str {
     }
     s.push("]")
     s.push(",\"contactSheet\":\"${json_escape_str(a.contact_sheet)}\",\"video\":\"${json_escape_str(a.video)}\",\"videoOffsetMs\":${a.video_offset_ms},\"audio\":\"${json_escape_str(a.audio)}\",\"audioStoppedAtMs\":${a.audio_stopped_at_ms}")
+    if a.transcript_missing.len() > 0 { s.push(",\"transcriptMissing\":\"${json_escape_str(a.transcript_missing)}\"") }
     if a.autocrop is .Some(b) { s.push(",\"autocrop\":${acod_json_box(b)}") }
     s.push(",\"cleanFrames\":[")
     i = 0

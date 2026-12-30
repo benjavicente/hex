@@ -1,0 +1,133 @@
+/// Annotate transcription recovery: no speech model is loaded (handle 0) and no UI is shown.
+namespace hex
+
+priv fn atr_arm(mut app: LiveRuntime, job_id: u64, end: u64) {
+    app.annot.asr_job_id = job_id
+    app.annot.clock.asr_chunk_end = end
+    app.annot.asr_deadline_ns = 1_000
+    app.machine.gen = job_id
+}
+
+test "annot transcribe: dictation, a timeout, and a failed piece never drop the rest of the capture" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Threads.Live, hex.net.WakeNoop, hex.net.Live, ui.WindowHost, hex.host.AsrHost, hex.host.AudioHost, hex.host.HotkeyHost, hex.host.PasteHost, hex.host.CleanupHost, hex.host.StatusHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-annot-asr-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = history_open_memory()?
+        defer { bsqlite.Database.close(move db) }
+        let app = lapi_new_live_app(mut db, tmp.path())
+        assert app.models.active_handle == 0
+        app.annot.phase = .Transcribing
+        app.annot.audio.committed = 16_000 * 60
+
+        // A dictation bumps the generation: the piece is given up, not the capture, and it costs no retry.
+        atr_arm(mut app, 7, 448_000)
+        app.machine.gen = 8
+        aact_step_transcribing(mut app, 0, 10)
+        assert app.annot.phase is .Transcribing && app.annot.asr_job_id == 0
+        assert app.annot.asr_offset == 0 && app.annot.clock.asr_retry_end == 0
+
+        // The interrupted job's late answer belongs to nothing.
+        on_annotate_asr_result(mut app, 7, true, "late")
+        assert app.annot.asr_parts.len() == 0 && app.annot.asr_offset == 0
+
+        // First timeout: the same piece again. Second: report it and go on with the next one.
+        atr_arm(mut app, 9, 448_000)
+        aact_step_transcribing(mut app, 0, 2_000)
+        assert app.annot.asr_offset == 0 && app.annot.clock.asr_retry_end == 448_000 && app.annot.last_error == ""
+        atr_arm(mut app, 10, 448_000)
+        aact_step_transcribing(mut app, 0, 2_000)
+        assert app.annot.asr_offset == 448_000 && app.annot.clock.asr_retry_end == 0
+        assert annot_format_missing(app.annot.clock.asr_missing.view_of()) == "0:00 to 0:28"
+
+        // One failure followed by an answer keeps the words, on the capture clock.
+        atr_arm(mut app, 11, 896_000)
+        on_annotate_asr_result(mut app, 11, false, "")
+        assert app.annot.asr_offset == 448_000 && app.annot.clock.asr_retry_end == 896_000
+        atr_arm(mut app, 12, 896_000)
+        on_annotate_asr_result(mut app, 12, true, "still talking")
+        assert app.annot.asr_offset == 896_000 && app.annot.clock.asr_retry_end == 0
+        assert app.annot.asr_parts.len() == 1 && app.annot.asr_parts[0] == "still talking" && app.annot.clock.asr_skips == 0
+        assert app.annot.clock.asr_words.len() == 2 && app.annot.clock.asr_words[0].t0 == 28_000
+        assert app.annot.clock.asr_words[1].t1 == 56_000
+    }
+}
+
+test "annot transcribe: a stuck worker ends the pass; what it never answered is named" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Threads.Live, hex.net.WakeNoop, hex.net.Live, ui.WindowHost, hex.host.AsrHost, hex.host.AudioHost, hex.host.HotkeyHost, hex.host.PasteHost, hex.host.CleanupHost, hex.host.StatusHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-annot-stuck-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = history_open_memory()?
+        defer { bsqlite.Database.close(move db) }
+        let app = lapi_new_live_app(mut db, tmp.path())
+        app.annot.phase = .Transcribing
+        app.annot.audio.committed = 16_000 * 1_800
+        let job: u64 = 20
+        // Errors come from the audio, so any number of them only cost themselves.
+        for end in [448_000u64, 896_000u64, 1_344_000u64] {
+            for _ in 0..2 {
+                atr_arm(mut app, job, end)
+                on_annotate_asr_result(mut app, job, false, "")
+                job += 1
+            }
+            assert app.annot.asr_offset == end && app.annot.clock.asr_skips == 0
+        }
+        for end in [1_792_000u64, 2_240_000u64] {
+            for _ in 0..2 {
+                atr_arm(mut app, job, end)
+                aact_step_transcribing(mut app, 0, 2_000)
+                job += 1
+            }
+            assert app.annot.phase is .Transcribing && app.annot.asr_offset == end
+        }
+        assert app.annot.clock.asr_skips == ANNOT_MAX_SKIPS && annot_format_missing(app.annot.clock.asr_missing.view_of()) == "0:00 to 2:20"
+        // 27 minutes are left: the capture is finished now, not an hour from now.
+        aact_step_transcribing(mut app, 0, 3_000)
+        assert app.annot.phase is .Idle
+    }
+}
+
+test "annot transcribe: a second try covers exactly the audio of the first" {
+    assert annot_retry_end(1_600, 241_600, 448_000) == 241_600
+    assert annot_retry_end(1_600, 0, 448_000) == 0
+    // A model swapped in since then cannot take that much: start over with what it can.
+    assert annot_retry_end(1_600, 241_600, 160_000) == 0
+}
+
+test "annot transcribe: lost words are named in the bundle, all of them" {
+    let spans: Vec<(u64, u64)> = []
+    annot_note_missing(mut spans, 0, 448_000)
+    annot_note_missing(mut spans, 9_632_000, 23_504_000)
+    let missing = annot_format_missing(spans.view_of())
+    assert missing == "0:00 to 0:28, 10:02 to 24:29"
+    let joined: Vec<(u64, u64)> = []
+    for i in 0..3 { annot_note_missing(mut joined, i * 448_100, (i + 1) * 448_100) }
+    assert joined.len() == 1 && annot_format_missing(joined.view_of()) == "0:00 to 1:25"
+    // Half a second at the end is still a span.
+    assert annot_format_missing([(163_200, 171_200)]) == "0:10 to 0:11"
+    let a = Annotation { id: "a", transcript_missing: missing.clone() }
+    assert annot_render_summary_md(a, "/x").contains("Transcript is incomplete: 0:00 to 0:28, 10:02 to 24:29 could not be transcribed.")
+    let back = annot_parse_package_json(annot_serialize_package_json(AnnotationPackage { format_version: ANNOT_FORMAT_VERSION, annotation: a.clone() }))
+    assert back is .Ok(p) && p.annotation.transcript_missing == missing
+}
+
+test "annot audio: quitting keeps the voice; a discarded capture leaves nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, hex.host.StatusHost } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-annot-quit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for discard in [false, true] {
+            let bundle = path_join(tmp.path(), if discard { "b.hexannotation" } else { "a.hexannotation" })
+            std.sys.Fs.make_dir_all(bundle)?
+            let rt = LiveAnnotRuntime {}
+            rt.phase = .Transcribing
+            rt.bundle_dir = bundle.clone()
+            rt.discard_on_finish = discard
+            rt.audio.path = path_join(bundle, ANNOT_PARTIAL_AUDIO_FILE)
+            let tap = Vec.filled<f32>(16_000, 0.1f32)
+            rt.audio.push(0, 1_000_000_000, tap.view_of())
+            close_live_annotate(mut rt)
+            assert std.sys.Fs.exists(path_join(bundle, ANNOT_AUDIO_FILE))? == !discard
+            assert !std.sys.Fs.exists(path_join(bundle, ANNOT_PARTIAL_AUDIO_FILE))?
+            assert std.sys.Fs.exists(bundle)? == !discard
+        }
+    }
+}
