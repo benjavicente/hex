@@ -169,6 +169,8 @@ test "annot safe paths, dir names, atomic publish, discovery and retention" {
         let plan: AnnotPruneBatch = annot_plan_retention(items.view_of(), now_ms, 3, 10)
         assert plan.expire_dirs.len() == 1 && plan.expire_dirs[0] == "/tmp/bh-test-atst-old"
         assert plan.prune_media_files.len() == 2 && plan.prune_media_files[0] == path_join("/tmp/bh-test-atst-media", "recording.mp4") && plan.prune_media_files[1] == path_join("/tmp/bh-test-atst-media", "audio.wav")
+        items[1].audio_partial = true
+        assert annot_plan_retention(items.view_of(), now_ms, 3, 10).prune_media_files[1] == path_join("/tmp/bh-test-atst-media", "audio.wav.partial")
     }
 }
 
@@ -583,17 +585,20 @@ test "annot batch spec: native batch TSV omits frames-clean, applies video offse
     assert plan.bundle.annotation.keyframes[0].clean_file == ""
     let json = annot_serialize_package_json(plan.bundle)
     assert !json.contains("cleanFile") && !json.contains("frames-clean")
-    let spec = annot_format_batch_spec(plan, "/tmp/bs1.hexannotation", 120, 1920)
+    let spec = annot_format_batch_spec(plan, "/tmp/bs1.hexannotation", 120, 1920, [])
     assert spec.kf_indices.len() == 2 && spec.kf_indices[0] == 0 && spec.kf_indices[1] == 1
     assert spec.tsv.starts_with("H\t1920\t560\t315\t12\t48\n")
     assert spec.tsv.contains("F\t1\t180\t")
     assert spec.tsv.contains("F\t2\t2080\t")
     assert spec.tsv.contains("/tmp/bs1.hexannotation/frames/frame-01.png\n")
     assert spec.tsv.contains("B\tm2\t0.6\t0.6\t0.8\t0.8\n")
-    assert !spec.tsv.contains("frames-clean")
+    assert !spec.tsv.contains("frames-clean") && !spec.tsv.contains("\nP\t")
+    // A still follows the frame it shows; the other frame is left to the decoder.
+    let kept = annot_format_batch_spec(plan, "/tmp/bs1.hexannotation", 120, 1920, [2200])
+    assert kept.tsv.contains("frames/frame-02.png\nP\t/tmp/bs1.hexannotation/stills/2200.jpg\n") && !kept.tsv.contains("frame-01.png\nP\t")
 }
 
-test "annot PR2: quiet 100ms chunk cut, audio clock sync, and padded WAV" {
+test "annot PR2: quiet 100ms chunk cut" {
     // 10 s (160_000 samples) of noisy DC-biased signal with a 100 ms quiet pocket at 7.0..7.1 s
     // (still carrying a 0.4 DC offset, which hex_dsp.measure_chunk removes).
     let pcm: Vec<f32> = Vec.with_capacity(160_000)
@@ -610,46 +615,6 @@ test "annot PR2: quiet 100ms chunk cut, audio clock sync, and padded WAV" {
     let silent: Vec<f32> = Vec.filled<f32>(20_000, 0.0)
     let scut = annot_quiet_chunk_end(silent.view_of(), 0, 16_000)
     assert scut == 16_000 - 800
-
-    // Audio tap clock: first 20 ms buffer (320 samples) arriving 300 ms after start -> 280 ms offset.
-    let clk = AnnotAudioClock { cap_start_ns: 1_000_000_000 }
-    let buf: Vec<f32> = []
-    let tap: Vec<f32> = Vec.filled<f32>(320, 0.5)
-    annot_push_audio_tap_capped(mut clk, mut buf, tap.view_of(), 1_300_000_000, true, 480)
-    assert clk.audio_started && clk.audio_start_offset_ms == 280 && buf.len() == 320 && !clk.audio_capped
-    // Second 320-sample buffer hits the 480-sample (30 ms) cap -> audio_stopped_at_ms = 280 + 30 = 310.
-    annot_push_audio_tap_capped(mut clk, mut buf, tap.view_of(), 1_320_000_000, true, 480)
-    assert clk.audio_capped && buf.len() == 480 && clk.audio_stopped_at_ms == 310
-    assert annot_resolve_audio_stopped_ms(clk, buf.len(), 1_000) == 310
-    assert annot_resolve_audio_stopped_ms(clk, buf.len(), 310) == 0
-
-    // Mic drop latches audio_stopped_at_ms without splicing later samples.
-    let clk2 = AnnotAudioClock { cap_start_ns: 0 }
-    let buf2: Vec<f32> = []
-    let empty_tap: Vec<f32> = []
-    annot_push_audio_tap_capped(mut clk2, mut buf2, tap.view_of(), 100, true, 10_000)
-    annot_push_audio_tap_capped(mut clk2, mut buf2, empty_tap.view_of(), 200, false, 10_000)
-    assert clk2.audio_capped && clk2.audio_stopped_at_ms == 20
-    annot_push_audio_tap_capped(mut clk2, mut buf2, tap.view_of(), 300, true, 10_000)
-    assert buf2.len() == 320
-
-    // Silent stall > 1.5 s before capture stop is also flagged.
-    let clk3 = AnnotAudioClock { audio_started: true, audio_start_offset_ms: 100 }
-    assert annot_resolve_audio_stopped_ms(clk3, 16_000, 3_000) == 1_100
-    assert annot_resolve_audio_stopped_ms(clk3, 16_000, 2_000) == 0
-
-    // Leading silence WAV prepends exact zero samples and valid RIFF header.
-    let tone: Vec<f32> = [0.5, -0.5, 0.25, -0.25]
-    let wav = annot_encode_wav_with_lead(tone.view_of(), 10)
-    assert wav.len() == 44 + (160 + 4) * 2
-    match wav_parse(wav.view_of()) {
-        .Ok(clip) => {
-            assert clip.sample_rate == 16_000u32 && clip.samples.len() == 164
-            assert clip.samples[0] == 0.0 && clip.samples[159] == 0.0
-            assert clip.samples[160] > 0.49 && clip.samples[161] < -0.49
-        }
-        .Err(_) => { assert false }
-    }
 }
 
 test "annot PR2: timed TSV parsing, spread_words fallback, clause alignment, codec, and summary" {

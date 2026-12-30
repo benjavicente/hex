@@ -144,6 +144,68 @@ static void test_annot_media_batch_async(const char *dir) {
         assert(w == 344 && h == 244);
         free(ps);
 
+        // A kept still is drawn instead of the video's frame; one that cannot be read is decoded.
+        NSString *kspec = [NSString stringWithFormat:
+            @"H\t640\t160\t90\t8\t40\nF\t1\t0\t0.5\t0.5\t1.0\t1.0\t%s\nP\t%s\nF\t2\t0\t0.5\t0.5\t1.0\t1.0\t%s\nP\t%s/gone.jpg\n",
+            f1, f2, f3, dir];
+        uint64_t ktok = hex_mac_annot_batch_submit((const uint8_t *)mp4, strlen(mp4),
+            (const uint8_t *)kspec.UTF8String, strlen(kspec.UTF8String), (const uint8_t *)sheet, strlen(sheet), NULL, 0);
+        assert(ktok != 0 && wait_batch(ktok, out, sizeof out) == 3 && out[0] == 1 && out[1] == 1 && out[2] == 1);
+        uint8_t *k1 = load_rgba(f1, &w, &h);
+        assert(w == 320 && h == 180 && k1[(90 * w + 160) * 4 + 2] > 180 && k1[(90 * w + 160) * 4] < 60); // blue, as f2 is
+        free(k1);
+        uint8_t *k2 = load_rgba(f3, &w, &h);
+        assert(w == 640 && h == 360 && k2[(180 * w + 320) * 4] > 180 && k2[(180 * w + 320) * 4 + 1] > 180); // yellow, from the video
+        free(k2);
+        // Frames without a still and frames whose still is unreadable reach the decoder together.
+        NSMutableString *many = [NSMutableString stringWithString:@"H\t64\t160\t90\t8\t40\n"];
+        for (int i = 0; i < 200; i++) {
+            [many appendFormat:@"F\t%d\t0\t0\t0\t1\t1\t%s/many-%d.png\n", i + 1, dir, i];
+            if (i % 2) [many appendFormat:@"P\t%s/gone.jpg\n", dir];
+        }
+        uint64_t ntok = hex_mac_annot_batch_submit((const uint8_t *)mp4, strlen(mp4),
+            (const uint8_t *)many.UTF8String, strlen(many.UTF8String), NULL, 0, NULL, 0);
+        uint8_t mout[201] = {0};
+        assert(ntok != 0 && wait_batch(ntok, mout, sizeof mout) == 201);
+        for (int i = 1; i <= 200; i++) assert(mout[i] == 1);
+        // With every frame kept, the video is not needed at all.
+        NSString *aspec = [NSString stringWithFormat:@"F\t1\t0\t0\t0\t1\t1\t%s\nP\t%s\n", f1, f2];
+        uint64_t atok = hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss),
+            (const uint8_t *)aspec.UTF8String, strlen(aspec.UTF8String), (const uint8_t *)sheet, strlen(sheet), NULL, 0);
+        assert(atok != 0 && wait_batch(atok, out, sizeof out) == 2 && out[0] == 1 && out[1] == 1);
+
+        // Drawn ahead, a frame waits next to its still and leaves its place alone; the batch then moves it there.
+        unlink(f1); unlink(f3);
+        NSString *row = @"H\t640\t160\t90\t8\t40\n%@F\t1\t0\t0\t0\t0.5\t0.5\t%s\nP\t%s\nB\t%s\t0.1\t0.1\t0.2\t0.2\n";
+        NSString *wait = [NSString stringWithFormat:@"%s.png", f2], *note = [NSString stringWithFormat:@"%s.note", f2];
+        NSString *ah = [NSString stringWithFormat:row, @"A\t1\n", f1, f2, "m1"];
+        assert(hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss), (const uint8_t *)ah.UTF8String, strlen(ah.UTF8String), NULL, 0, NULL, 0) != 0);
+        for (int i = 0; i < 2000 && access(note.UTF8String, F_OK) != 0; i++) usleep(5000);
+        assert(access(note.UTF8String, F_OK) == 0 && access(wait.UTF8String, F_OK) == 0 && access(f1, F_OK) != 0);
+        while (hex_mac_annot_batch_cancel(UINT64_MAX, 1)) {}
+        struct stat before, after;
+        assert(stat(wait.UTF8String, &before) == 0);
+        // A frame whose badge changed since is drawn again; the same one is moved, not drawn.
+        NSString *other = [NSString stringWithFormat:row, @"", f3, f2, "m2"], *same = [NSString stringWithFormat:row, @"", f1, f2, "m1"];
+        uint64_t otok = hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss), (const uint8_t *)other.UTF8String, strlen(other.UTF8String), (const uint8_t *)sheet, strlen(sheet), NULL, 0);
+        assert(otok != 0 && wait_batch(otok, out, sizeof out) == 2 && out[0] == 1 && out[1] == 1 && access(wait.UTF8String, F_OK) == 0);
+        uint64_t stok = hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss), (const uint8_t *)same.UTF8String, strlen(same.UTF8String), (const uint8_t *)sheet, strlen(sheet), NULL, 0);
+        assert(stok != 0 && wait_batch(stok, out, sizeof out) == 2 && out[0] == 1 && out[1] == 1 && access(wait.UTF8String, F_OK) != 0);
+        assert(stat(f1, &after) == 0 && after.st_ino == before.st_ino);
+        // A place the renderer refuses is refused for a waiting image too.
+        unlink(note.UTF8String);
+        assert(hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss), (const uint8_t *)ah.UTF8String, strlen(ah.UTF8String), NULL, 0, NULL, 0) != 0);
+        for (int i = 0; i < 2000 && access(note.UTF8String, F_OK) != 0; i++) usleep(5000);
+        assert(access(wait.UTF8String, F_OK) == 0);
+        NSString *link = [NSString stringWithFormat:row, @"", sym, f2, "m1"];
+        uint64_t ltok = hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss), (const uint8_t *)link.UTF8String, strlen(link.UTF8String), NULL, 0, NULL, 0);
+        assert(ltok != 0 && wait_batch(ltok, out, sizeof out) == 2 && out[1] == 0 && access(wait.UTF8String, F_OK) == 0);
+        unlink(wait.UTF8String);
+        // The note is still there, but its image is gone: drawn as usual.
+        unlink(f1);
+        stok = hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss), (const uint8_t *)same.UTF8String, strlen(same.UTF8String), (const uint8_t *)sheet, strlen(sheet), NULL, 0);
+        assert(stok != 0 && wait_batch(stok, out, sizeof out) == 2 && out[1] == 1 && access(f1, F_OK) == 0);
+
         // Missing video completes cleanly with all-zero ok flags and sheet_ok=0.
         NSString *mspec = [NSString stringWithFormat:@"F\t1\t0\t0\t0\t1\t1\t%s\n", f1];
         uint64_t mtok = hex_mac_annot_batch_submit((const uint8_t *)miss, strlen(miss),

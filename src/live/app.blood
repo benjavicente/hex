@@ -538,7 +538,7 @@ priv fn run_live_app(launch: LiveLaunchOptions) -> u8
         app.settings.mic_level = live_step_mic_level(app.settings.mic_level, live_peak, app.history_open || mtg_rec)
         if mtg_rec { labs_capture_meeting_tracks(mut app, is_rec, now_ns) }
         if annot_rec {
-            annot_push_audio_tap(mut app.annot.clock, mut app.annot.pcm_16k, app.audio.tap_16k.view_of(), now_ns, app.audio.handle != 0)
+            aact_capture_audio(mut app, now_ns)
         }
 
         if app.history_open {

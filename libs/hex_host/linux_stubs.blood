@@ -59,6 +59,14 @@ pub fn linux_screen_rec_set_quality(_quality: u64) -> u64 { 0 }
 @export("hex_mac_screen_rec_video_offset_ms")
 pub fn linux_screen_rec_video_offset_ms() -> u64 { 0 }
 
+@target(os: "linux")
+@export("hex_mac_screen_rec_set_stills_dir")
+pub fn linux_screen_rec_set_stills_dir(_dir: [u8]) -> u64 { 0 }
+
+@target(os: "linux")
+@export("hex_mac_screen_rec_keep_still")
+pub fn linux_screen_rec_keep_still(_still_id: u64) -> u64 { 0 }
+
 // ---- Liquid Glass HUD ----
 
 @target(os: "linux")

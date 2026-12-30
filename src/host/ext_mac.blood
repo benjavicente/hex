@@ -715,6 +715,17 @@ priv fn host_screen_rec_set_quality(quality: u64) needs { hex_host.StatusHost } 
     let _ = hex_host.StatusHost.screen_rec_set_quality(quality)
 }
 
+/// The next recording keeps stills in `dir`, and its file is not laid out for streaming.
+priv fn host_screen_rec_set_stills_dir(dir: str) needs { hex_host.StatusHost } {
+    let db = std.bytes.of_str(dir)
+    let _ = hex_host.StatusHost.screen_rec_set_stills_dir(db.view_of())
+}
+
+/// Keeps the frame on screen now as `<still_id>.jpg`, without waiting for it.
+priv fn host_screen_rec_keep_still(still_id: u64) needs { hex_host.StatusHost } {
+    let _ = hex_host.StatusHost.screen_rec_keep_still(still_id)
+}
+
 priv fn host_screen_rec_video_offset_ms() -> u64 needs { hex_host.StatusHost } {
     hex_host.StatusHost.screen_rec_video_offset_ms()
 }

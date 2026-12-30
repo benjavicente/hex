@@ -1,0 +1,67 @@
+/// Annotate tests for images drawn while recording. Nothing is recorded or drawn.
+namespace hex
+
+/// What the renderer compares: the crop, still, strokes, and badges of each image, without its number,
+/// video time, and place, which may change until Stop.
+priv fn aht_images(spec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in spec.lines() {
+        if line.starts_with("F\t") {
+            let f = line.split("\t")
+            out.push("${f[3]} ${f[4]} ${f[5]} ${f[6]}")
+        } else if out.len() > 0 {
+            let last = out.len() - 1
+            out[last].push("\n${line}")
+        }
+    }
+    out
+}
+
+test "annot ahead: a settled mark is drawn once, exactly as it is after Stop" {
+    provide { std.sys.MemFs } {
+        let bundle = "/cap/x.hexannotation"
+        std.sys.Fs.make_dir_all(annot_stills_dir(bundle))?
+        for name in ["1200.jpg", "4000.jpg", "9000.jpg"] { std.sys.write_text(path_join(annot_stills_dir(bundle), name), "x")? }
+        let mark: fn(u64, u64) -> str = { t, x => "${t - 300}\t${t}\t1440\t900\t0\t#FF3B30\t4.5\t${x},1000,0,${x + 900},2000,200\n" }
+        let click: fn(u64) -> str = { t => "${t}\t${t}\t1440\t900\tclick\t#FF3B30\t0.0\t7000,7000,0\n" }
+        let sec: u64 = 1_000_000_000
+        let rt = LiveAnnotRuntime {}
+        rt.bundle_dir = bundle.clone()
+        rt.frame_w = 1_440
+        rt.frame_h = 900
+        rt.clock.cap_start_ns = 100 * sec
+        assert annot_ahead_spec(mut rt, 101 * sec) == ""
+
+        // A click 1.4 s later still counts for the crop, so the image waits for it.
+        rt.strokes_tsv = mark(1_200, 1_000)
+        assert annot_ahead_spec(mut rt, 102 * sec) == ""
+        rt.strokes_tsv.push(click(2_600))
+        // Looked at a moment ago.
+        assert annot_ahead_spec(mut rt, 103 * sec) == ""
+        let first = annot_ahead_spec(mut rt, 105 * sec)
+        assert first.contains("\nA\t1\n") && aht_images(first).len() == 1
+        assert annot_ahead_spec(mut rt, 110 * sec) == ""
+
+        // One mark without a still is left for the video; the one before keeps its image.
+        rt.strokes_tsv.push("${mark(4_000, 3_000)}${mark(6_000, 5_000)}")
+        let second = aht_images(annot_ahead_spec(mut rt, 112 * sec))
+        assert second.len() == 2 && second[0] == aht_images(first)[0]
+
+        // After Stop the last mark is due at once.
+        rt.strokes_tsv.push(mark(9_000, 6_000))
+        rt.clock.cap_stop_ns = 109 * sec + sec / 10
+        let last = aht_images(annot_ahead_spec(mut rt, 113 * sec))
+        assert last.len() == 3 && last[1] == second[1]
+        assert annot_ahead_spec(mut rt, 114 * sec) == ""
+
+        let words = "all of it, with more to say than before"
+        let plan = annot_build_pipeline_plan(AnnotPlanInput {
+            id: "x", created_at_ms: 5, duration_ms: 9_100, frame_w: 1_440, frame_h: 900, transcript: words, app_name: "App",
+            window_title: "Title", page_url: "https://example.com", strokes_tsv: rt.strokes_tsv.clone(), bundle_dir: bundle.clone(),
+        })
+        let done = annot_format_batch_spec(plan, bundle, 240, ANNOT_DEFAULT_FRAME_W, annot_list_stills(bundle).view_of())
+        assert !done.tsv.contains("\nA\t")
+        let images = aht_images(done.tsv)
+        for image in last { assert images.contains(image) }
+    }
+}

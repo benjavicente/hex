@@ -1,0 +1,72 @@
+/// Screen stills kept at the moment a mark or click ends. They let the marked frames be drawn right
+/// after Stop instead of decoded out of the recording, which takes about 0.2 s of video chip time per
+/// frame. A still is named after the capture time it shows; a frame without one is decoded as before.
+namespace hex
+
+priv const ANNOT_STILLS_DIR: str = "stills"
+/// How late a still may be taken: the same slack the video decoder gets.
+priv const ANNOT_STILL_SLACK_MS: u64 = 50
+
+/// Clicks closer than this to another image never become one (see `annot_select_keyframes`).
+priv const ANNOT_CLICK_SPACING_MS: u64 = 900
+
+priv fn annot_stills_dir(bundle_dir: str) -> str { path_join(bundle_dir, ANNOT_STILLS_DIR) }
+
+/// When the mark on an overlay row ended, unless that is too long ago for the screen to still show it.
+priv fn annot_still_time(row: str, now_ms: u64) -> Option<u64> {
+    let fields = row.split("\t")
+    if fields.len() < 2 { return .None }
+    let .Some(t1) = apip_parse_i64(fields[1]) else { return .None }
+    if t1 < 0 || now_ms > t1.to_u64() + ANNOT_STILL_SLACK_MS { return .None }
+    .Some(t1.to_u64())
+}
+
+/// The capture times worth a still among `rows`: every mark, and as many clicks as could ever become
+/// images (the first ones, 900 ms apart), so a long capture full of clicks does not fill the disk.
+priv fn annot_stills_wanted(rows: str, now_ms: u64, mut clock: AnnotAudioClock) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in rows.lines() {
+        let .Some(t) = annot_still_time(row, now_ms) else { continue }
+        let fields = row.split("\t")
+        if fields.len() > 4 && fields[4] == "click" {
+            if clock.click_stills >= ANNOT_MAX_KEYFRAMES { continue }
+            if clock.click_stills > 0 && t < clock.click_still_ms + ANNOT_CLICK_SPACING_MS { continue }
+            clock.click_stills += 1
+            clock.click_still_ms = t
+        }
+        out.push(t)
+    }
+    out
+}
+
+/// Keeps the frame on screen for the marks in `rows`, which the overlay has just reported.
+priv fn annot_keep_stills(rows: str, now_ns: u64, mut clock: AnnotAudioClock) needs { hex_host.StatusHost } {
+    let now_ms = if now_ns > clock.cap_start_ns { (now_ns - clock.cap_start_ns) / 1_000_000 } else { 0 }
+    for t in annot_stills_wanted(rows, now_ms, mut clock) { host_screen_rec_keep_still(t) }
+}
+
+/// The capture times that have a still.
+priv fn annot_list_stills(bundle_dir: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(annot_stills_dir(bundle_dir))? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if !e.name.ends_with(".jpg") { continue }
+        if apip_parse_i64(e.name[0..(e.name.len() - 4)]) is .Some(t) && t >= 0 { out.push(t.to_u64()) }
+    }
+    out
+}
+
+/// The still of capture time `t`, or "".
+priv fn annot_still_at(bundle_dir: str, stills: [u64], t: u64) -> str {
+    for s in stills {
+        if s == t { return path_join(annot_stills_dir(bundle_dir), "${t}.jpg") }
+    }
+    ""
+}
+
+/// Stills are scratch: the finished bundle keeps the marked frames and the recording.
+priv fn annot_remove_stills(bundle_dir: str) needs { std.sys.Fs } {
+    if bundle_dir.ends_with(".hexannotation") {
+        let _ = (try std.sys.Fs.remove_tree(annot_stills_dir(bundle_dir))).is_ok()
+    }
+}

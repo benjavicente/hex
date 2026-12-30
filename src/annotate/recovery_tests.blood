@@ -21,6 +21,13 @@ priv fn art_sample_stroke_tsv() -> str {
     "500\t900\t1280\t720\tink\t#ff3b30\t4.0\t1000,2000,0,5000,2000,400\n"
 }
 
+/// A track of `samples` recorded without a gap, as `aact_capture_audio` leaves it.
+priv fn art_track(bdir: str, samples: u64) -> AnnotAudioTrack needs { std.sys.Fs } {
+    let tr = AnnotAudioTrack { path: path_join(bdir, ANNOT_PARTIAL_AUDIO_FILE) }
+    tr.push(0, samples * 62_500, Vec.filled<f32>(samples, 0.05f32).view_of())
+    tr
+}
+
 test "annot recovery preserves audio, strokes, summary, and decodable manifest on failure" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bh-annot-rec-")?
@@ -30,16 +37,19 @@ test "annot recovery preserves audio, strokes, summary, and decodable manifest o
         assert atst_mkdir(bdir)
 
         let rt = art_make_rt(bdir, "rec-audio-ink", .Finalizing)
-        rt.pcm_16k = Vec.filled<f32>(3200, 0.05f32)
-        rt.clock.audio_started = true
-        rt.clock.audio_start_offset_ms = 20
+        rt.audio = art_track(bdir, 3200)
+        rt.asr_parts = ["first words"]
+        rt.asr_offset = 1600
+        assert atst_mkdir(annot_stills_dir(bdir))
         rt.strokes_tsv = art_sample_stroke_tsv()
 
         let outcome = annot_handle_failure_rt(mut rt, "Timed out finalizing recording", 1_700_000_185_000u64, 5u64)
         assert outcome is .Recovered { has_video: false, has_audio: true, has_notes: true, manifest_ok: true, .. }
         assert rt.phase is .Idle
         assert rt.last_bundle_dir == bdir
-        assert rt.pcm_16k.len() == 0
+        assert rt.audio.committed == 0
+        assert !(std.sys.Fs.exists(path_join(bdir, ANNOT_PARTIAL_AUDIO_FILE))?)
+        assert !(std.sys.Fs.exists(annot_stills_dir(bdir))?)
 
         let msg = annot_format_failure_message("Timed out finalizing recording", outcome)
         assert msg.contains("Video failed (Timed out finalizing recording).")
@@ -52,6 +62,8 @@ test "annot recovery preserves audio, strokes, summary, and decodable manifest o
         let summary = std.sys.Fs.read_text(path_join(bdir, "summary.md"))?
         assert summary.contains("Recovery note: video recording did not finish cleanly (Timed out finalizing recording).")
         assert summary.contains("Preserved audio & notes.")
+        assert summary.contains("first words")
+        assert summary.contains("0:00 to 0:01 could not be transcribed")
 
         let (pkg, is_legacy) = match annot_read_dir(bdir) {
             .Ok(v) => v
@@ -101,7 +113,7 @@ test "annot recovery preserves strokes-only and audio-only bundles and keeps non
         let aud_dir = path_join(root, "aud.hexannotation")
         assert atst_mkdir(aud_dir)
         let rt_aud = art_make_rt(aud_dir, "rec-aud", .Finalizing)
-        rt_aud.pcm_16k = Vec.filled<f32>(ANNOT_MIN_AUDIO_SAMPLES, 0.01f32)
+        rt_aud.audio = art_track(aud_dir, ANNOT_MIN_AUDIO_SAMPLES)
         let out_aud = annot_handle_failure_rt(mut rt_aud, "Annotation recording timed out while finishing.", 1_700_000_185_000u64, 4u64)
         assert out_aud is .Recovered { has_video: false, has_audio: true, has_notes: false, manifest_ok: true, .. }
         assert rt_aud.phase is .Idle
@@ -134,7 +146,7 @@ test "annot recovery removes empty bundle only when terminal and always discards
         assert atst_mkdir(busy_dir)
         assert atst_mkdir(path_join(busy_dir, ".hex-rec-abc123"))
         let rt_busy = art_make_rt(busy_dir, "rec-busy", .Finalizing)
-        rt_busy.pcm_16k = Vec.filled<f32>(100, 0.0f32)
+        rt_busy.audio = art_track(busy_dir, 100)
         let out_busy = annot_handle_failure_rt(mut rt_busy, "Timed out", 1_700_000_185_000u64, 4u64)
         assert out_busy is .DeferredRemove
         assert rt_busy.phase is .Cancelling
@@ -165,7 +177,7 @@ test "annot recovery removes empty bundle only when terminal and always discards
         assert atst_mkdir(can_dir)
         let rt_can = art_make_rt(can_dir, "rec-can", .Recording)
         rt_can.discard_on_finish = true
-        rt_can.pcm_16k = Vec.filled<f32>(4000, 0.1f32)
+        rt_can.audio = art_track(can_dir, 4000)
         rt_can.strokes_tsv = art_sample_stroke_tsv()
         let out_can_busy = annot_handle_failure_rt(mut rt_can, "Cancelled", 1_700_000_150_000u64, 4u64)
         assert out_can_busy is .DeferredRemove

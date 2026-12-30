@@ -37,12 +37,11 @@ priv struct LiveAnnotRuntime {
     last_toggle_ms: u64 = 0
     hold_down_ns: u64 = 0
     hold_drawing: bool = false
-    pcm_16k: Vec<f32> = []
+    audio: AnnotAudioTrack = AnnotAudioTrack {}
     clock: AnnotAudioClock = AnnotAudioClock {}
     transcript: str = ""
     asr_parts: Vec<str> = []
     asr_offset: u64 = 0
-    asr_chunk_samples: u64 = 0
     asr_job_id: u64 = 0
     asr_deadline_ns: u64 = 0
     asr_wait_ns: u64 = 0
@@ -89,12 +88,13 @@ priv fn aact_reset(mut rt: LiveAnnotRuntime) {
     rt.display_y = 0.0
     rt.hold_down_ns = 0
     rt.hold_drawing = false
-    rt.pcm_16k = []
+    rt.audio = AnnotAudioTrack {}
     rt.clock = AnnotAudioClock {}
     rt.transcript = ""
     rt.asr_parts = []
     rt.asr_offset = 0
-    rt.asr_chunk_samples = 0
+    // A piece still decoding for a capture that is gone must not hold the model.
+    if rt.asr_job_id != 0 { rt.pending_cancel_asr_job = rt.asr_job_id }
     rt.asr_job_id = 0
     rt.asr_deadline_ns = 0
     rt.asr_wait_ns = 0
@@ -139,10 +139,11 @@ priv fn aact_report_error(mut app: LiveRuntime, msg: str, show_toast: bool) need
 }
 
 priv fn aact_fail_or_recover(mut app: LiveRuntime, reason: str, now_ms: u64, rec_status: u64, close_overlay: bool)
-    needs { hex_host.StatusHost, std.sys.Fs }
+    needs { hex_host.AsrHost, hex_host.StatusHost, std.sys.Fs }
 {
     aact_drain_strokes(mut app.annot)
     if close_overlay { host_annot_overlay_close() }
+    host_annot_batch_cancel(ANNOT_AHEAD_TOKEN, 1)
     let outcome = annot_handle_failure_rt(mut app.annot, reason, now_ms, rec_status)
     if outcome is .Recovered { .. } {
         app.capture.disk_cache.invalidate()
@@ -159,6 +160,12 @@ priv fn aact_remove_dir_safe(dir: str) needs { std.sys.Fs } {
     let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
 }
 
+/// Removes a bundle that images may still be drawn into.
+priv fn aact_discard_dir(dir: str) needs { hex_host.StatusHost, std.sys.Fs } {
+    host_annot_batch_cancel(ANNOT_AHEAD_TOKEN, 1)
+    aact_remove_dir_safe(dir)
+}
+
 priv fn aact_write_text_atomic(path: str, content: str) -> bool needs { std.sys.Fs } {
     let (pid, nonce) = std.sys.Fs.temp_seed("summary.md")
     let tmp = "${path}.${pid}.${nonce}.tmp"
@@ -173,7 +180,7 @@ priv fn aact_write_text_atomic(path: str, content: str) -> bool needs { std.sys.
     true
 }
 
-priv fn aact_drain_strokes(mut rt: LiveAnnotRuntime) needs { hex_host.StatusHost } {
+priv fn aact_drain_strokes(mut rt: LiveAnnotRuntime) needs { hex_host.AsrHost, hex_host.StatusHost } {
     let iters: u64 = 0
     while iters < 64 {
         iters += 1
@@ -181,13 +188,14 @@ priv fn aact_drain_strokes(mut rt: LiveAnnotRuntime) needs { hex_host.StatusHost
         if chunk.len() == 0 { break }
         if rt.strokes_tsv.len() + chunk.len() <= 2_000_000u64 {
             rt.strokes_tsv.push(chunk)
+            annot_keep_stills(chunk, host_now_ns(), mut rt.clock)
         } else if rt.last_error.len() == 0 {
             rt.last_error = "Annotation stroke buffer limit reached (2 MB)."
         }
     }
 }
 
-priv fn close_live_annotate(mut rt: LiveAnnotRuntime) needs { hex_host.StatusHost } {
+priv fn close_live_annotate(mut rt: LiveAnnotRuntime) needs { hex_host.StatusHost, std.sys.Fs } {
     host_annot_capsule_set_result(HostAnnotResult { kind: 0u64 })
     host_annot_overlay_close()
     if rt.media_tok != 0 {
@@ -197,6 +205,16 @@ priv fn close_live_annotate(mut rt: LiveAnnotRuntime) needs { hex_host.StatusHos
     if rt.phase is .Recording || rt.phase is .Finalizing || rt.phase is .Cancelling {
         if !host_screen_rec_stop_and_wait() {
             rt.last_error = "Annotation recording did not finish before exit."
+        }
+    }
+    if rt.bundle_dir.len() > 0 {
+        // Quitting keeps what was captured, except a capture being discarded, and no scratch.
+        if rt.discard_on_finish {
+            aact_discard_dir(rt.bundle_dir)
+        } else {
+            let _ = rt.audio.publish(path_join(rt.bundle_dir, ANNOT_AUDIO_FILE))
+            host_annot_batch_cancel(ANNOT_AHEAD_TOKEN, 1)
+            annot_remove_stills(rt.bundle_dir)
         }
     }
     aact_reset(mut rt)
@@ -233,23 +251,19 @@ priv fn finish_live_annotate(mut app: LiveRuntime, cancel: bool, now_ms: u64) ->
         } else {
             let bdir = app.annot.bundle_dir.clone()
             aact_reset(mut app.annot)
-            aact_remove_dir_safe(bdir)
+            aact_discard_dir(bdir)
         }
         app.menu.last_refresh_ns = 0
         return true
     }
     if app.annot.phase is .Transcribing {
         if !cancel { return false }
-        if app.annot.asr_job_id != 0 {
-            app.annot.pending_cancel_asr_job = app.annot.asr_job_id
-        }
-        app.annot.asr_job_id = 0
         app.annot.last_toggle_ms = now_ms
         host_annot_capsule_set_result(HostAnnotResult { kind: 0u64 })
         host_annot_overlay_close()
         let bdir = app.annot.bundle_dir.clone()
         aact_reset(mut app.annot)
-        aact_remove_dir_safe(bdir)
+        aact_discard_dir(bdir)
         app.menu.last_refresh_ns = 0
         return true
     }
@@ -281,7 +295,7 @@ priv fn finish_live_annotate(mut app: LiveRuntime, cancel: bool, now_ms: u64) ->
         if app.annot.media_tok == 0 && (rst == 0 || rst == 5) {
             let bdir = app.annot.bundle_dir.clone()
             aact_reset(mut app.annot)
-            aact_remove_dir_safe(bdir)
+            aact_discard_dir(bdir)
         } else {
             app.annot.phase = .Cancelling
         }
@@ -290,36 +304,6 @@ priv fn finish_live_annotate(mut app: LiveRuntime, cancel: bool, now_ms: u64) ->
     host_annot_capsule_set_result(HostAnnotResult { kind: 1u64, title: "Processing…" })
     app.annot.phase = .Finalizing
     true
-}
-
-priv fn on_annotate_asr_result(mut app: LiveRuntime, job_id: u64, ok: bool, text: str) needs { hex_host.AsrHost } {
-    if !(app.annot.phase is .Transcribing) || app.annot.asr_job_id != job_id { return }
-    app.annot.asr_job_id = 0
-    let timings_tsv = host_asr_take_timings(app.models.active_handle, job_id)
-    let total = app.annot.pcm_16k.len()
-    let chunk_start = app.annot.asr_offset
-    let raw_end = if app.annot.clock.asr_chunk_end > chunk_start {
-        app.annot.clock.asr_chunk_end
-    } else {
-        akf_sat_add(chunk_start, app.annot.asr_chunk_samples)
-    }
-    let chunk_end = if raw_end > total { total } else { raw_end }
-    app.annot.clock.asr_chunk_end = 0
-    if ok {
-        let base_ms = akf_sat_add(app.annot.clock.audio_start_offset_ms, chunk_start / 16)
-        let chunk_dur_ms = if chunk_end > chunk_start { (chunk_end - chunk_start) / 16 } else { 0 }
-        annot_append_timed_chunk(
-            mut app.annot.asr_parts,
-            mut app.annot.clock.asr_segments,
-            mut app.annot.clock.asr_words,
-            mut app.annot.clock.asr_estimated,
-            text,
-            timings_tsv,
-            base_ms,
-            chunk_dur_ms,
-        )
-    }
-    app.annot.asr_offset = chunk_end
 }
 
 /// Writes `summary.md` and atomically publishes `annotation.json` last, after all images finish.
@@ -351,7 +335,16 @@ priv fn aact_publish_bundle(
             app.history.captures.needs_refresh = true
             let _ = host_paste_copy_user(summary_md)
             let trimmed_t = transcript.trim()
-            let snippet = if trimmed_t.len() > 0 { format_single_line(trimmed_t, 28) } else { "Saved" }
+            // What was lost comes before what was said: this is the one place everybody looks.
+            let snippet = if plan.bundle.annotation.transcript_missing.len() > 0 {
+                "Saved, transcript incomplete"
+            } else if plan.bundle.annotation.audio_stopped_at_ms > 0 {
+                "Saved, audio cut short"
+            } else if trimmed_t.len() > 0 {
+                format_single_line(trimmed_t, 28)
+            } else {
+                "Saved"
+            }
             let sheet_path = if has_sheet { sheet_abs } else { "" }
             app.annot.result_open = true
             app.annot.result_bundle_dir = bdir.clone()
@@ -374,7 +367,7 @@ priv fn aact_publish_bundle(
 }
 
 priv fn aact_finalize_bundle(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
-    needs { hex_host.PasteHost, hex_host.StatusHost, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, std.sys.Fs }
+    needs { hex_host.AsrHost, hex_host.PasteHost, hex_host.StatusHost, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, std.sys.Fs }
 {
     if app.annot.title_tok != 0 {
         if host_ax_title_poll(app.annot.title_tok) is .Some(t) {
@@ -400,7 +393,7 @@ priv fn aact_finalize_bundle(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
     let clk = std.mem.replace(mut app.annot.clock, AnnotAudioClock {})
     let dur = annot_compute_duration_ms(clk, created, app.annot.stopped_at_ms, now_ms)
     let tsv = app.annot.strokes_tsv.clone()
-    let transcript = app.annot.transcript.clone()
+    let transcript = drop_join_chunks(app.annot.asr_parts.view_of())
     let fw = app.annot.frame_w
     let fh = app.annot.frame_h
     let video_offset = akf_sat_add(host_screen_rec_video_offset_ms(), clk.rec_start_lag_ms).to_i64()
@@ -408,16 +401,11 @@ priv fn aact_finalize_bundle(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
     let bundle_id = app.annot.bundle_id.clone()
     let window_title = app.annot.window_title.clone()
     let page_url = app.annot.page_url.clone()
-    let pcm_len = app.annot.pcm_16k.len()
-    let audio_stopped_ms = annot_resolve_audio_stopped_ms(clk, pcm_len, dur)
-    let has_audio = false
-    if pcm_len >= ANNOT_MIN_AUDIO_SAMPLES {
-        let wav = annot_encode_wav_with_lead(app.annot.pcm_16k.view_of(), clk.audio_start_offset_ms)
-        has_audio = try {
-            std.sys.Fs.write("${bdir}/audio.wav", wav)?
-            true
-        } catch { std.sys.IoError { .. } => false }
-    }
+    let audio_stopped_ms = annot_audio_stopped_ms(app.annot.audio, dur)
+    let audio_path = app.annot.audio.path.clone()
+    let saved = app.annot.audio.publish(path_join(bdir, ANNOT_AUDIO_FILE))
+    if saved is .Failed { aact_report_error(mut app, "Annotation audio could not be saved; it is kept at ${audio_path}", false) }
+    let has_audio = saved is .Yes
     let transcript_data: Option<AnnotationTranscript> = if transcript.trim().len() > 0 || clk.asr_words.len() > 0 || clk.asr_segments.len() > 0 {
         .Some(AnnotationTranscript {
             source: "hex", text: transcript.clone(),
@@ -443,9 +431,12 @@ priv fn aact_finalize_bundle(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
     plan.bundle.annotation.video = "recording.mp4"
     plan.bundle.annotation.video_offset_ms = video_offset
     plan.bundle.annotation.audio_stopped_at_ms = audio_stopped_ms
-    if has_audio { plan.bundle.annotation.audio = "audio.wav" }
+    plan.bundle.annotation.transcript_missing = annot_format_missing(clk.asr_missing.view_of())
+    if has_audio { plan.bundle.annotation.audio = ANNOT_AUDIO_FILE }
+    if saved is .Failed { plan.bundle.annotation.audio = ANNOT_PARTIAL_AUDIO_FILE }
     if made_frames {
-        let spec = annot_format_batch_spec(plan, bdir, video_offset, ANNOT_DEFAULT_FRAME_W)
+        host_annot_batch_cancel(ANNOT_AHEAD_TOKEN, 0)
+        let spec = annot_format_batch_spec(plan, bdir, video_offset, ANNOT_DEFAULT_FRAME_W, annot_list_stills(bdir).view_of())
         if spec.kf_indices.len() > 0 {
             let sheet_abs = "${bdir}/contact-sheet.png"
             let tok = host_annot_batch_submit(HostAnnotBatchRequest { video_path: vpath, spec_tsv: move spec.tsv, sheet_png: sheet_abs, title: id.clone() })
@@ -466,19 +457,14 @@ priv fn aact_finalize_bundle(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
             }
         }
     }
+    // No batch queued up behind the one ahead, so it may still be writing there.
+    host_annot_batch_cancel(ANNOT_AHEAD_TOKEN, 1)
+    annot_remove_stills(bdir)
     let no_ok: Vec<bool> = []
     aact_publish_bundle(mut app, bdir, bundle_id, transcript, move plan, no_ok.view_of(), false)
 }
 
 // Post-capture capsule routing, Always, and Undo live in src/annotate/capsule.blood.
-
-priv fn aact_finish_transcribing(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
-    needs { hex_host.PasteHost, hex_host.StatusHost, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, std.sys.Fs }
-{
-    app.annot.transcript = drop_join_chunks(app.annot.asr_parts.view_of())
-    aact_finalize_bundle(mut app, now_ms, now_ns)
-    app.menu.last_refresh_ns = 0
-}
 
 priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_level: f32)
     needs { ui.WindowHost, hex_host.AsrHost, hex_host.PasteHost, hex_host.StatusHost, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, std.sys.Fs }
@@ -533,10 +519,15 @@ priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_l
                 let err = host_screen_rec_last_error()
                 let msg = if err.len() > 0 { err } else if rst == 0 { "Annotation recording stopped unexpectedly." } else { "Annotation recording failed." }
                 aact_fail_or_recover(mut app, msg, now_ms, rst, true)
+                return
             }
         }
+        aact_step_ahead(mut app, now_ns)
+        aact_step_rolling(mut app, now_ns)
         return
     }
+    // A dictation takes the model from a piece in every phase, not only while pieces are submitted.
+    if app.annot.asr_job_id != 0 { aact_check_piece(mut app, now_ns) }
     if app.annot.phase is .Cancelling {
         if app.annot.media_tok != 0 {
             if host_annot_batch_poll(app.annot.media_tok) is .Pending { return }
@@ -553,7 +544,7 @@ priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_l
             host_annot_overlay_close()
             let bdir = app.annot.bundle_dir.clone()
             aact_reset(mut app.annot)
-            aact_remove_dir_safe(bdir)
+            aact_discard_dir(bdir)
         }
         return
     }
@@ -565,6 +556,7 @@ priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_l
                     let bdir = app.annot.bundle_dir.clone()
                     host_annot_batch_cancel(tok, 2u64)
                     aact_reset(mut app.annot)
+                    annot_remove_stills(bdir)
                     aact_report_error(mut app, "Annotation frame render timed out; recording kept at ${bdir}", true)
                     app.menu.last_refresh_ns = 0
                 }
@@ -576,6 +568,7 @@ priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_l
                 let idxs = std.mem.replace(mut app.annot.pending_job_indices, [])
                 let plan_opt = std.mem.replace(mut app.annot.pending_plan, .None)
                 aact_reset(mut app.annot)
+                annot_remove_stills(bdir)
                 if plan_opt is .Some(plan) {
                     let ok_mask: Vec<bool> = Vec.filled<bool>(plan.bundle.annotation.keyframes.len(), false)
                     for i in 0..idxs.len() {
@@ -591,6 +584,7 @@ priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_l
             .Failed => {
                 let bdir = app.annot.bundle_dir.clone()
                 aact_reset(mut app.annot)
+                annot_remove_stills(bdir)
                 aact_report_error(mut app, "Could not render annotation frames; recording kept at ${bdir}", true)
                 app.menu.last_refresh_ns = 0
             }
@@ -601,16 +595,9 @@ priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_l
         let rst = host_screen_rec_status()
         if rst == 0 {
             let has_video: bool = try { std.sys.Fs.stat(app.annot.video_path)?.len > 0 } catch { std.sys.IoError { .. } => false }
-            if has_video && app.annot.pcm_16k.len() >= 3200u64 && (app.models.active_handle != 0 || app.models.unloaded_idle) {
-                app.annot.phase = .Transcribing
-                app.annot.asr_offset = 0
-                app.annot.asr_chunk_samples = drop_chunk_samples_for_cap(app.settings.asr_max_audio_ms)
-                app.annot.asr_parts = []
-                app.annot.asr_job_id = 0
-                app.annot.asr_deadline_ns = 0
-                app.annot.asr_wait_ns = 0
-                app.annot.asr_submit_fails = 0
-                host_annot_capsule_set_result(HostAnnotResult { kind: 1u64, title: "Transcribing…" })
+            aact_end_audio(mut app)
+            if has_video && app.annot.audio.heard() >= 3200u64 {
+                aact_begin_transcribing(mut app)
             } else {
                 aact_finalize_bundle(mut app, now_ms, now_ns)
                 app.menu.last_refresh_ns = 0
@@ -627,56 +614,8 @@ priv fn step_live_annotate(mut app: LiveRuntime, now_ms: u64, now_ns: u64, mic_l
         return
     }
     if app.annot.phase is .Transcribing {
-        let asr = app.models.active_handle
-        if app.annot.asr_job_id != 0 {
-            if app.machine.gen != app.annot.asr_job_id || now_ns >= app.annot.asr_deadline_ns {
-                if asr != 0 { host_asr_cancel_all(asr, app.annot.asr_job_id) }
-                app.annot.asr_job_id = 0
-                aact_finish_transcribing(mut app, now_ms, now_ns)
-            }
-            return
-        }
-        let total = app.annot.pcm_16k.len()
-        if app.annot.asr_offset >= total || total == 0 {
-            aact_finish_transcribing(mut app, now_ms, now_ns)
-            return
-        }
-        if asr == 0 && app.models.unloaded_idle {
-            if !labs_ensure_model_loaded(mut app, now_ns) {
-                aact_finish_transcribing(mut app, now_ms, now_ns)
-                return
-            }
-            if app.annot.asr_wait_ns == 0 {
-                app.annot.asr_wait_ns = now_ns + 12_000_000_000u64
-            } else if now_ns >= app.annot.asr_wait_ns {
-                aact_finish_transcribing(mut app, now_ms, now_ns)
-            }
-            return
-        }
-        let busy = asr == 0 || !live_asr_idle_for_swap(app)
-        if busy {
-            if app.annot.asr_wait_ns == 0 {
-                app.annot.asr_wait_ns = now_ns + 12_000_000_000u64
-            } else if now_ns >= app.annot.asr_wait_ns {
-                aact_finish_transcribing(mut app, now_ms, now_ns)
-            }
-            return
-        }
-        let end_i = annot_quiet_chunk_end(app.annot.pcm_16k.view_of(), app.annot.asr_offset, app.annot.asr_chunk_samples)
-        let job_id = app.machine.gen + 1
-        if host_asr_submit_offline_timed(asr, job_id, app.annot.pcm_16k.view_of()[app.annot.asr_offset..end_i]) {
-            app.machine.gen = job_id
-            app.annot.asr_job_id = job_id
-            app.annot.clock.asr_chunk_end = end_i
-            app.annot.asr_deadline_ns = now_ns + 25_000_000_000u64
-            app.annot.asr_wait_ns = 0
-            app.annot.asr_submit_fails = 0
-        } else {
-            app.annot.asr_submit_fails += 1
-            if app.annot.asr_submit_fails >= 3 {
-                aact_finish_transcribing(mut app, now_ms, now_ns)
-            }
-        }
+        aact_step_ahead(mut app, now_ns)
+        aact_step_transcribing(mut app, now_ms, now_ns)
     }
 }
 

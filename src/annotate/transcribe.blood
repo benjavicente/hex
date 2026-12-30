@@ -1,0 +1,260 @@
+/// Live Annotate audio: streams the microphone tap to disk while recording and transcribes the track
+/// one piece at a time behind it, so Stop leaves only a short tail. Every piece is read back from
+/// disk, so falling behind costs time after Stop, never words. Dictation always goes first; an
+/// interrupted piece is redone.
+namespace hex
+
+/// Pieces in a row that got no answer after Stop before the rest is too: a worker that is stuck would otherwise
+/// hold the capture for longer than it lasted.
+priv const ANNOT_MAX_SKIPS: u64 = 2
+priv const ANNOT_ASR_DEADLINE_NS: u64 = 25_000_000_000
+/// How long the words may wait after Stop for a model that is still loading.
+priv const ANNOT_ASR_MODEL_WAIT_NS: u64 = 60_000_000_000
+/// While recording, a piece is cut at a quiet point 10 to 15 s in, as Hex 3 does.
+priv const ANNOT_ROLLING_SAMPLES: u64 = 240_000
+
+priv fn aact_capture_audio(mut app: LiveRuntime, now_ns: u64) needs { hex_host.StatusHost, std.sys.Fs } {
+    // Audio delivered after the stop belongs to no capture.
+    if app.annot.clock.cap_stop_ns != 0 || app.annot.audio.stopped_at_ms != 0 { return }
+    app.annot.audio.push(app.annot.clock.cap_start_ns, now_ns, app.audio.tap_16k.view_of())
+    aact_report_audio_stop(mut app)
+}
+
+/// Writes the last of the audio once the capture has ended.
+priv fn aact_end_audio(mut app: LiveRuntime) needs { hex_host.StatusHost, std.sys.Fs } {
+    if app.annot.audio.stopped_at_ms != 0 { return }
+    let _ = app.annot.audio.flush()
+    aact_report_audio_stop(mut app)
+}
+
+priv fn aact_report_audio_stop(mut app: LiveRuntime) needs { hex_host.StatusHost } {
+    if app.annot.audio.stopped_at_ms != 0 {
+        let why = if app.annot.audio.failed { "could not be written to disk" } else { "reached its 8 hour limit" }
+        aact_report_error(mut app, "Annotation audio ${why}; audio stopped at ${annot_format_length(app.annot.audio.stopped_at_ms)}.", false)
+    }
+}
+
+/// Capture is over: finishes whatever the pieces decoded during it have not covered.
+priv fn aact_begin_transcribing(mut app: LiveRuntime) needs { hex_host.StatusHost } {
+    app.annot.phase = .Transcribing
+    app.annot.asr_wait_ns = 0
+    app.annot.asr_submit_fails = 0
+    host_annot_capsule_set_result(HostAnnotResult { kind: 1u64, title: "Transcribing…" })
+}
+
+/// The next piece's largest size, or 0 when a capture still recording has not filled one yet.
+@budget(max_heap_allocs: 0)
+priv fn annot_piece_cap(recording: bool, ready: u64, model_cap: u64) -> u64 {
+    if !recording { return model_cap }
+    let cap = std.num.min(ANNOT_ROLLING_SAMPLES, model_cap)
+    if ready > cap { cap } else { 0 }
+}
+
+/// Notes audio that has no words, so the finished bundle and the capsule can say so.
+priv fn annot_note_missing(mut missing: Vec<(u64, u64)>, from: u64, to: u64) {
+    if missing.len() > 0 && missing[missing.len() - 1].1 >= from {
+        // It goes on where the last span stopped.
+        missing[missing.len() - 1].1 = to
+        return
+    }
+    missing.push((from, to))
+}
+
+/// "0:00 to 0:28, 10:02 to 24:29"; an end inside a second counts as the whole second.
+priv fn annot_format_missing(missing: [(u64, u64)]) -> str {
+    let out: str = ""
+    for span in missing {
+        if out.len() > 0 { out.push(", ") }
+        let end_ms = (span.1 + 15_999) / 16_000 * 1_000
+        out.push("${annot_format_length(span.0 / 16)} to ${annot_format_length(end_ms)}")
+    }
+    out
+}
+
+/// Ends the pass. Audio left untranscribed is reported, never dropped silently.
+priv fn aact_finish_transcribing(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
+    needs { hex_host.AsrHost, hex_host.PasteHost, hex_host.StatusHost, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, std.sys.Fs }
+{
+    if app.annot.asr_offset < app.annot.audio.committed {
+        annot_note_missing(mut app.annot.clock.asr_missing, app.annot.asr_offset, app.annot.audio.committed)
+    }
+    if app.annot.clock.asr_missing.len() > 0 {
+        aact_report_error(mut app, "Annotation transcript is incomplete: ${annot_format_missing(app.annot.clock.asr_missing.view_of())} could not be transcribed.", false)
+    }
+    aact_finalize_bundle(mut app, now_ms, now_ns)
+    app.menu.last_refresh_ns = 0
+}
+
+/// A piece failed or timed out: try it once more. After Stop a second failure notes the piece and moves
+/// on, so one bad piece never costs the rest of the capture its words. Before that, the whole piece
+/// waits for Stop, when whatever went wrong may have passed.
+priv fn aact_piece_failed(mut app: LiveRuntime) {
+    let end = app.annot.clock.asr_chunk_end
+    app.annot.clock.asr_chunk_end = 0
+    if app.annot.clock.asr_retry_end == 0 {
+        app.annot.clock.asr_retry_end = end
+        return
+    }
+    app.annot.clock.asr_retry_end = 0
+    if !(app.annot.phase is .Transcribing) {
+        app.annot.asr_submit_fails = 3
+        return
+    }
+    annot_note_missing(mut app.annot.clock.asr_missing, app.annot.asr_offset, end)
+    app.annot.asr_offset = std.num.max(end, app.annot.asr_offset + 1)
+}
+
+priv fn on_annotate_asr_result(mut app: LiveRuntime, job_id: u64, ok: bool, text: str) needs { hex_host.AsrHost } {
+    if app.annot.phase is .Idle || app.annot.asr_job_id != job_id { return }
+    app.annot.asr_job_id = 0
+    // Even an error is an answer: music the model cannot decode is no reason to give up on the rest.
+    app.annot.clock.asr_skips = 0
+    let timings_tsv = host_asr_take_timings(app.models.active_handle, job_id)
+    if !ok {
+        aact_piece_failed(mut app)
+        return
+    }
+    let start = app.annot.asr_offset
+    let end = app.annot.clock.asr_chunk_end
+    annot_append_timed_chunk(
+        mut app.annot.asr_parts,
+        mut app.annot.clock.asr_segments,
+        mut app.annot.clock.asr_words,
+        mut app.annot.clock.asr_estimated,
+        text,
+        timings_tsv,
+        start / 16,
+        (end - start) / 16,
+    )
+    app.annot.clock.asr_chunk_end = 0
+    app.annot.clock.asr_retry_end = 0
+    app.annot.asr_offset = end
+}
+
+/// Gives up a job that a dictation took the model from, or that ran out of time.
+priv fn aact_check_piece(mut app: LiveRuntime, now_ns: u64) needs { hex_host.AsrHost } {
+    let interrupted = app.machine.gen != app.annot.asr_job_id
+    if !interrupted && now_ns < app.annot.asr_deadline_ns { return }
+    let asr = app.models.active_handle
+    if asr != 0 { host_asr_cancel_all(asr, app.annot.asr_job_id) }
+    app.annot.asr_job_id = 0
+    // After a dictation the same piece runs again; it did nothing wrong.
+    if interrupted { return }
+    let from = app.annot.asr_offset
+    aact_piece_failed(mut app)
+    if app.annot.asr_offset != from { app.annot.clock.asr_skips += 1 }
+}
+
+/// Where the second try must end, or 0 when the next piece is a first try. It stops where the first one
+/// did, so audio that has not failed yet is never given up with it; a model swapped in since then that
+/// cannot take that much starts over.
+@budget(max_heap_allocs: 0)
+priv fn annot_retry_end(offset: u64, retry_end: u64, cap: u64) -> u64 {
+    if retry_end > offset && retry_end - offset <= cap { retry_end } else { 0 }
+}
+
+priv fn aact_read_piece(mut app: LiveRuntime, cap: u64) -> Option<AnnotAudioPiece> needs { std.sys.Fs } {
+    let retry = annot_retry_end(app.annot.asr_offset, app.annot.clock.asr_retry_end, cap)
+    app.annot.clock.asr_retry_end = retry
+    annot_read_piece(app.annot.audio.path, app.annot.asr_offset, if retry != 0 { retry } else { app.annot.audio.committed }, cap)
+}
+
+/// Moves past the next piece if it holds no speech, which needs no model.
+priv fn aact_skip_silence(mut app: LiveRuntime, cap: u64) -> bool needs { std.sys.Fs } {
+    let .Some(piece) = aact_read_piece(mut app, cap) else { return false }
+    if piece.pcm.len() > 0 { return false }
+    app.annot.asr_offset = piece.end
+    true
+}
+
+/// Submits the next piece. False when it cannot be read or the worker refuses it.
+priv fn aact_submit_piece(mut app: LiveRuntime, cap: u64, now_ns: u64) -> bool needs { hex_host.AsrHost, std.sys.Fs } {
+    let .Some(piece) = aact_read_piece(mut app, cap) else { return false }
+    if piece.pcm.len() == 0 {
+        app.annot.asr_offset = piece.end
+        return true
+    }
+    let job_id = app.machine.gen + 1
+    if !host_asr_submit_offline_timed(app.models.active_handle, job_id, piece.pcm.view_of()) { return false }
+    app.machine.gen = job_id
+    app.settings.last_activity_ns = now_ns
+    app.annot.asr_job_id = job_id
+    app.annot.clock.asr_chunk_end = piece.end
+    app.annot.asr_deadline_ns = now_ns + ANNOT_ASR_DEADLINE_NS
+    true
+}
+
+/// True while a model that cannot take a piece yet is on its way.
+priv fn aact_model_coming(app: LiveRuntime) -> bool needs { hex_host.AsrHost } {
+    match host_asr_ready_state(app.models.active_handle) {
+        .Ready => false
+        .Loading => true
+        .Failed => app.models.is_warming()
+    }
+}
+
+/// Transcribes behind a capture that is still recording. Anything that goes wrong here waits for Stop.
+priv fn aact_step_rolling(mut app: LiveRuntime, now_ns: u64) needs { hex_host.AsrHost, std.sys.Fs } {
+    if app.annot.asr_job_id != 0 {
+        aact_check_piece(mut app, now_ns)
+        return
+    }
+    if app.annot.asr_submit_fails >= 3 { return }
+    app.annot.asr_offset = std.num.max(app.annot.asr_offset, app.annot.audio.lead)
+    let done = app.annot.asr_offset
+    let ready = if app.annot.audio.committed > done { app.annot.audio.committed - done } else { 0 }
+    let cap = annot_piece_cap(true, ready, drop_chunk_samples_for_cap(app.settings.asr_max_audio_ms))
+    if cap == 0 { return }
+    // A loading model would accept a piece and spend the piece's deadline on loading.
+    if aact_model_coming(app) { return }
+    if app.models.active_handle == 0 {
+        if !app.models.unloaded_idle || aact_skip_silence(mut app, cap) { return }
+        if !labs_ensure_model_loaded(mut app, now_ns) { app.annot.asr_submit_fails = 3 }
+        return
+    }
+    // A model that failed may still be replaced during the recording.
+    if !(host_asr_ready_state(app.models.active_handle) is .Ready) || !live_asr_idle_for_swap(app) { return }
+    if aact_submit_piece(mut app, cap, now_ns) {
+        app.annot.asr_submit_fails = 0
+    } else {
+        app.annot.asr_submit_fails += 1
+    }
+}
+
+priv fn aact_step_transcribing(mut app: LiveRuntime, now_ms: u64, now_ns: u64)
+    needs { hex_host.AsrHost, hex_host.PasteHost, hex_host.StatusHost, hex_net.LoopbackHttp, hex_net.ServiceDiscovery, std.sys.Fs }
+{
+    if app.annot.asr_job_id != 0 {
+        aact_check_piece(mut app, now_ns)
+        return
+    }
+    app.annot.asr_offset = std.num.max(app.annot.asr_offset, app.annot.audio.lead)
+    if app.annot.asr_offset >= app.annot.audio.committed || app.annot.clock.asr_skips >= ANNOT_MAX_SKIPS {
+        aact_finish_transcribing(mut app, now_ms, now_ns)
+        return
+    }
+    let ready = app.annot.audio.committed - app.annot.asr_offset
+    let cap = annot_piece_cap(false, ready, drop_chunk_samples_for_cap(app.settings.asr_max_audio_ms))
+    if aact_model_coming(app) {
+        if app.annot.asr_wait_ns == 0 {
+            app.annot.asr_wait_ns = now_ns + ANNOT_ASR_MODEL_WAIT_NS
+        } else if now_ns >= app.annot.asr_wait_ns {
+            aact_finish_transcribing(mut app, now_ms, now_ns)
+        }
+        return
+    }
+    if app.models.active_handle == 0 {
+        if aact_skip_silence(mut app, cap) { return }
+        // Without a model to bring back, the words are missing and the bundle says so.
+        if !labs_ensure_model_loaded(mut app, now_ns) { aact_finish_transcribing(mut app, now_ms, now_ns) }
+        return
+    }
+    app.annot.asr_wait_ns = 0
+    if !live_asr_idle_for_swap(app) { return }
+    if aact_submit_piece(mut app, cap, now_ns) {
+        app.annot.asr_submit_fails = 0
+    } else {
+        app.annot.asr_submit_fails += 1
+        if app.annot.asr_submit_fails >= 3 { aact_finish_transcribing(mut app, now_ms, now_ns) }
+    }
+}

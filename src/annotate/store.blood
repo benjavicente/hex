@@ -206,6 +206,7 @@ priv fn annot_discover(roots: [str]) -> Vec<DiscoveredAnnotation> needs { std.sy
                 contact_sheet: contact,
                 has_video: has_video,
                 has_audio: has_audio,
+                audio_partial: a.audio == ANNOT_PARTIAL_AUDIO_FILE,
                 pinned: pinned,
                 destination_title: dest_title,
             })
@@ -255,7 +256,7 @@ priv fn annot_plan_retention(items: [DiscoveredAnnotation], now_ms: u64, media_d
                 plan.prune_media_files.push(path_join(item.dir, ANNOT_VIDEO_FILE))
             }
             if item.has_audio {
-                plan.prune_media_files.push(path_join(item.dir, ANNOT_AUDIO_FILE))
+                plan.prune_media_files.push(path_join(item.dir, if item.audio_partial { ANNOT_PARTIAL_AUDIO_FILE } else { ANNOT_AUDIO_FILE }))
             }
         }
     }

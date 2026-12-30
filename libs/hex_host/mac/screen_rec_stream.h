@@ -125,7 +125,7 @@ static CMSampleBufferRef hex_rec_copy_shifted_buffer(CMSampleBufferRef sbuf, dou
     }
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = outW; cfg.height = outH; cfg.minimumFrameInterval = CMTimeMake(1, fpsInt);
-    cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.queueDepth = 6; cfg.showsCursor = YES;
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.queueDepth = _stillsDir ? 7 : 6; cfg.showsCursor = YES;
     cfg.scalesToFit = YES;
     cfg.colorSpaceName = kCGColorSpaceSRGB;
     if (_mode == 1) {
@@ -658,6 +658,7 @@ static CMSampleBufferRef hex_rec_copy_shifted_buffer(CMSampleBufferRef sbuf, dou
 
         if (type == SCStreamOutputTypeScreen) {
             if (CMSampleBufferGetImageBuffer(retimed) == NULL) { CFRelease(retimed); return; }
+            [self holdStillFrame:retimed]; // even when the busy encoder drops this frame
             if (!_sessionStarted) {
                 if (!_writer || !_videoInput) { CFRelease(retimed); return; }
                 if (_writer.status == AVAssetWriterStatusUnknown) {
