@@ -1,0 +1,189 @@
+/// Annotate's microphone track: 16 kHz mono PCM16 streamed to `audio.wav.partial` while the capture
+/// records, so memory never grows with its length (as Hex 3's `capture_host/timeline.rs`). Sample N
+/// sits at N / 16 ms on the capture clock: the lead before the first sound and every span the
+/// microphone was away are written as silence. Operates purely over `std.sys.Fs`.
+namespace hex
+
+priv const ANNOT_PARTIAL_AUDIO_FILE: str = "audio.wav.partial"
+/// A capture keeps at most 8 hours of audio, as Hex 3 does. It bounds disk use only (~920 MB).
+priv const ANNOT_MAX_AUDIO_SAMPLES: u64 = 8 * 3_600 * 16_000
+/// Most audio held in memory between writes: 1 s.
+priv const ANNOT_AUDIO_FLUSH_SAMPLES: u64 = 16_000
+/// Audio missing for less than 200 ms is delivery jitter, not a gap.
+priv const ANNOT_AUDIO_GAP_SAMPLES: u64 = 3_200
+/// A tap this long is catching up after a UI stall and more may still wait in the ring, so a gap is
+/// only judged once the backlog drains.
+priv const ANNOT_AUDIO_BACKLOG_SAMPLES: u64 = 16_000
+/// Less audio than this (100 ms) is not worth an `audio.wav`.
+priv const ANNOT_MIN_AUDIO_SAMPLES: u64 = 1_600
+/// -60 dBFS over 20 ms: the floor Hex 3 uses to keep silent pieces away from the model.
+priv const ANNOT_SILENCE_RMS: f32 = 0.001
+priv const ANNOT_SILENCE_FRAME: u64 = 320
+
+pub struct AnnotAudioTrack {
+    priv path: str = ""
+    priv started: bool = false
+    /// Silence before the first sound.
+    priv lead: u64 = 0
+    /// Samples the file holds, lead and gaps included.
+    priv committed: u64 = 0
+    /// Silence still to write before `pending`.
+    priv gap: u64 = 0
+    priv pending: Vec<f32> = []
+    /// Where Hex had to stop keeping audio (length limit or failed write); 0 while it keeps it.
+    priv stopped_at_ms: u64 = 0
+    priv failed: bool = false
+    priv max_samples: u64 = ANNOT_MAX_AUDIO_SAMPLES
+}
+
+priv fn annot_wav_header(samples: u64) -> Vec<u8> {
+    let none: Vec<f32> = []
+    let out = wav_encode_pcm16(none.view_of(), 16_000u32)
+    let data_bytes = (samples * 2).to_u32()
+    put_u32_le_vec(mut out, 4, 36u32 + data_bytes)
+    put_u32_le_vec(mut out, 40, data_bytes)
+    out
+}
+
+/// Voice stays owner-only, as the finished bundle's other files are.
+priv fn annot_create_wav(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.close_quiet(move file)
+    let header = annot_wav_header(0)
+    std.sys.Fs.write_all(file, header.view_of())?
+}
+
+priv fn annot_checkpoint_wav(path: str, previous: u64, total: u64, pcm: [f32]) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if previous == 0 { annot_create_wav(path)? }
+    let bytes = wav_encode_pcm16(pcm, 16_000u32)
+    let header = annot_wav_header(total)
+    wav_append_checkpoint(path, header.view_of(), 2 * previous, 2 * total, bytes.view_of()[header.len()..bytes.len()])?
+}
+
+/// The next sample's position on the capture clock.
+@budget(max_heap_allocs: 0)
+pub fn AnnotAudioTrack.position(tr: AnnotAudioTrack) -> u64 {
+    tr.committed + tr.gap + tr.pending.len()
+}
+
+priv fn AnnotAudioTrack.stop_at(mut tr: AnnotAudioTrack, samples: u64) {
+    if tr.stopped_at_ms == 0 { tr.stopped_at_ms = std.num.max(1u64, samples / 16) }
+}
+
+/// Writes what is pending. A failed write ends the track at the last sample that reached the file.
+pub fn AnnotAudioTrack.flush(mut tr: AnnotAudioTrack) -> bool needs { std.sys.Fs } {
+    if tr.failed { return false }
+    let total = tr.position()
+    if total == tr.committed { return true }
+    let ok = annot_checkpoint_wav(tr.path, tr.committed, total, tr.pending.view_of()) ?? false
+    tr.pending.clear()
+    tr.gap = 0
+    if !ok {
+        tr.failed = true
+        tr.stop_at(tr.committed)
+        return false
+    }
+    tr.committed = total
+    true
+}
+
+/// Adds the audio that ended at `now_ns`, with silence for whatever the clock says is missing before it.
+pub fn AnnotAudioTrack.push(mut tr: AnnotAudioTrack, cap_start_ns: u64, now_ns: u64, tap: [f32]) needs { std.sys.Fs } {
+    if tr.stopped_at_ms != 0 || tap.len() == 0 || tr.path.len() == 0 { return }
+    let elapsed_us = if now_ns > cap_start_ns { (now_ns - cap_start_ns) / 1_000 } else { 0 }
+    let clock = elapsed_us * 16 / 1_000
+    let have = tr.position() + tap.len()
+    let missing = if clock > have { clock - have } else { 0 }
+    if !tr.started {
+        tr.started = true
+        tr.lead = std.num.min(missing, tr.max_samples)
+    } else if missing < ANNOT_AUDIO_GAP_SAMPLES || tap.len() >= ANNOT_AUDIO_BACKLOG_SAMPLES {
+        missing = 0
+    }
+    if missing > 0 {
+        if !tr.flush() { return }
+        tr.gap = std.num.min(missing, tr.max_samples - tr.committed)
+    }
+    let keep = std.num.min(tap.len(), tr.max_samples - tr.position())
+    for i in 0..keep { tr.pending.push(tap[i]) }
+    let full = keep < tap.len()
+    if full || tr.committed == 0 || tr.pending.len() >= ANNOT_AUDIO_FLUSH_SAMPLES {
+        if !tr.flush() { return }
+    }
+    if full { tr.stop_at(tr.committed) }
+}
+
+/// Samples heard since the first sound (gaps included).
+@budget(max_heap_allocs: 0)
+pub fn AnnotAudioTrack.heard(tr: AnnotAudioTrack) -> u64 {
+    if tr.committed > tr.lead { tr.committed - tr.lead } else { 0 }
+}
+
+@derive(Eq, Show, Copy)
+pub enum AnnotAudioSaved {
+    Yes
+    /// There was nothing worth keeping.
+    Empty
+    /// The audio is still in its partial file.
+    Failed
+}
+
+/// Gives the finished track its `audio.wav` name, or removes a file with nothing worth keeping.
+pub fn AnnotAudioTrack.publish(mut tr: AnnotAudioTrack, final_path: str) -> AnnotAudioSaved needs { std.sys.Fs } {
+    let _ = tr.flush()
+    if tr.committed == 0 && !tr.failed { return .Empty }
+    if tr.heard() < ANNOT_MIN_AUDIO_SAMPLES {
+        let _ = (try std.sys.Fs.remove(tr.path)).is_ok()
+        return .Empty
+    }
+    if (try std.sys.Fs.rename(tr.path, final_path)).is_ok() { .Yes } else { .Failed }
+}
+
+/// Where the capture's audio ends, when it does not run to the end: the track had to stop, or the
+/// microphone went away more than 1.5 s before the capture did.
+priv fn annot_audio_stopped_ms(tr: AnnotAudioTrack, duration_ms: u64) -> u64 {
+    let end_ms = std.num.max(1u64, tr.position() / 16)
+    let stopped = if tr.stopped_at_ms > 0 {
+        tr.stopped_at_ms
+    } else if tr.started && duration_ms > akf_sat_add(end_ms, 1_500) {
+        end_ms
+    } else {
+        0
+    }
+    if stopped < duration_ms { stopped } else { 0 }
+}
+
+/// Speech models invent text for silence, so gaps and a muted microphone never reach them.
+@budget(max_heap_allocs: 0)
+priv fn annot_is_silent(pcm: [f32]) -> bool {
+    let at: u64 = 0
+    while at < pcm.len() {
+        let end = std.num.min(at + ANNOT_SILENCE_FRAME, pcm.len())
+        if hex.dsp.measure_chunk(pcm[at..end]).rms >= ANNOT_SILENCE_RMS { return false }
+        at = end
+    }
+    true
+}
+
+priv struct AnnotAudioPiece {
+    /// End of the piece, in samples on the capture clock.
+    end: u64
+    /// Empty when the piece holds no speech.
+    pcm: Vec<f32> = []
+}
+
+/// Reads one piece of the track from disk: at most `cap` samples from `offset`, cut at a quiet point.
+priv fn annot_read_piece(path: str, offset: u64, total: u64, cap: u64) -> Option<AnnotAudioPiece> needs { std.sys.Fs } {
+    if offset >= total || cap == 0 { return .None }
+    let .Ok(hdr) = wav_inspect_file(path, 0) else { return .None }
+    // One sample past the cap tells the cut that audio continues.
+    let want = std.num.min(cap + 1, total - offset)
+    let .Ok(pcm) = wav_read_mono_f32_range(path, hdr, offset, want) else { return .None }
+    if pcm.len() != want { return .None }
+    let len = annot_quiet_chunk_end(pcm.view_of(), 0, cap)
+    if annot_is_silent(pcm.view_of()[0..len]) { return .Some(AnnotAudioPiece { end: offset + len }) }
+    pcm.truncate(len)
+    .Some(AnnotAudioPiece { end: offset + len, pcm })
+}

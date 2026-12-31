@@ -140,6 +140,8 @@ priv struct Annotation {
     video_offset_ms: i64 = 0
     audio: str = ""
     audio_stopped_at_ms: u64 = 0
+    /// Spans of the audio that have no words because transcribing them failed.
+    transcript_missing: str = ""
     autocrop: Option<NormBox> = Option<NormBox>.None
     clean_frames: Vec<str> = []
     destination: Option<AnnotationDestination> = Option<AnnotationDestination>.None
@@ -188,6 +190,8 @@ priv struct DiscoveredAnnotation {
     contact_sheet: str
     has_video: bool
     has_audio: bool
+    /// The audio could not be given its final name.
+    audio_partial: bool = false
     pinned: bool
     destination_title: str
 }

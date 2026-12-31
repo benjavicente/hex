@@ -3,7 +3,6 @@
 /// user cancel, and never unlinks a bundle directory while the native recorder is still active.
 namespace hex
 
-priv const ANNOT_MIN_AUDIO_SAMPLES: u64 = 1600
 // Exceeds native macOS stopCapture (6 s) + finishWriting (20 s) timeouts so the host
 // recorder finishes or cancels cleanly before the coordinator times out.
 priv const ANNOT_FINALIZE_TIMEOUT_MS: u64 = 35_000
@@ -41,20 +40,6 @@ priv fn annot_compute_duration_ms(clk: AnnotAudioClock, created_at_ms: u64, stop
     }
 }
 
-priv fn arec_write_bytes_atomic(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
-    let (pid, nonce) = std.sys.Fs.temp_seed("audio.wav")
-    let tmp = "${path}.${pid}.${nonce}.tmp"
-    if !(try std.sys.Fs.write(tmp, data)).is_ok() {
-        let _ = (try std.sys.Fs.remove(tmp)).is_ok()
-        return false
-    }
-    if !(try std.sys.Fs.rename(tmp, path)).is_ok() {
-        let _ = (try std.sys.Fs.remove(tmp)).is_ok()
-        return false
-    }
-    true
-}
-
 priv fn arec_preserved_label(has_video: bool, has_audio: bool, has_notes: bool) -> str {
     if has_audio && has_notes {
         "audio & notes"
@@ -70,10 +55,11 @@ priv fn arec_preserved_label(has_video: bool, has_audio: bool, has_notes: bool) 
 }
 
 priv fn arec_build_transcript(rt: LiveAnnotRuntime) -> Option<AnnotationTranscript> {
-    if rt.transcript.trim().len() > 0 || rt.clock.asr_words.len() > 0 || rt.clock.asr_segments.len() > 0 {
+    let text = drop_join_chunks(rt.asr_parts.view_of())
+    if text.trim().len() > 0 || rt.clock.asr_words.len() > 0 || rt.clock.asr_segments.len() > 0 {
         .Some(AnnotationTranscript {
             source: "hex",
-            text: rt.transcript.clone(),
+            text,
             segments: rt.clock.asr_segments.clone(),
             words: rt.clock.asr_words.clone(),
             estimated: rt.clock.asr_estimated,
@@ -94,7 +80,8 @@ priv fn annot_handle_failure_rt(
 ) -> AnnotFailureOutcome needs { std.sys.Fs } {
     let bdir = rt.bundle_dir.clone()
     let has_video = !rt.discard_on_finish && annot_file_nonempty(rt.video_path)
-    let has_pcm = rt.pcm_16k.len() >= ANNOT_MIN_AUDIO_SAMPLES
+    if !rt.discard_on_finish { let _ = rt.audio.flush() }
+    let has_pcm = rt.audio.heard() >= ANNOT_MIN_AUDIO_SAMPLES
     let transcript_data = arec_build_transcript(rt)
     let has_transcript = transcript_data is .Some
     let dur = annot_compute_duration_ms(rt.clock, rt.created_at_ms, rt.stopped_at_ms, now_ms)
@@ -113,7 +100,7 @@ priv fn annot_handle_failure_rt(
             duration_ms: dur,
             frame_w: rt.frame_w,
             frame_h: rt.frame_h,
-            transcript: rt.transcript.clone(),
+            transcript: drop_join_chunks(rt.asr_parts.view_of()),
             app_name: rt.app_name.clone(),
             window_title: rt.window_title.clone(),
             page_url: rt.page_url.clone(),
@@ -130,18 +117,21 @@ priv fn annot_handle_failure_rt(
         let has_notes = has_ink || has_transcript
         if has_video || has_pcm || has_notes {
             let dir_ok = (try std.sys.Fs.make_dir_all(bdir)).is_ok()
-            let has_audio = false
-            if dir_ok && has_pcm {
-                let wav = annot_encode_wav_with_lead(rt.pcm_16k.view_of(), rt.clock.audio_start_offset_ms)
-                has_audio = arec_write_bytes_atomic(path_join(bdir, ANNOT_AUDIO_FILE), wav)
+            let audio_stopped_ms = annot_audio_stopped_ms(rt.audio, dur)
+            // Pieces after the last decoded one have no words; the notes name them.
+            if has_pcm && rt.asr_offset < rt.audio.committed {
+                annot_note_missing(mut rt.clock.asr_missing, std.num.max(rt.asr_offset, rt.audio.lead), rt.audio.committed)
             }
+            let saved = rt.audio.publish(path_join(bdir, ANNOT_AUDIO_FILE))
+            let has_audio = has_pcm && !(saved is .Empty)
             let no_ok: Vec<bool> = []
             annot_retain_rendered_keyframes(mut plan, no_ok.view_of())
             plan.bundle.annotation.contact_sheet = ""
             plan.bundle.annotation.target.bundle_id = rt.bundle_id.clone()
             plan.bundle.annotation.video = if has_video { ANNOT_VIDEO_FILE } else { "" }
-            plan.bundle.annotation.audio = if has_audio { ANNOT_AUDIO_FILE } else { "" }
-            plan.bundle.annotation.audio_stopped_at_ms = annot_resolve_audio_stopped_ms(rt.clock, rt.pcm_16k.len(), dur)
+            plan.bundle.annotation.audio = if !has_audio { "" } else if saved is .Failed { ANNOT_PARTIAL_AUDIO_FILE } else { ANNOT_AUDIO_FILE }
+            plan.bundle.annotation.audio_stopped_at_ms = audio_stopped_ms
+            plan.bundle.annotation.transcript_missing = annot_format_missing(rt.clock.asr_missing.view_of())
             let summary_md = annot_render_summary_md(plan.bundle.annotation, bdir)
             let clean_reason = ahf_clean_line(reason.trim())
             let what = arec_preserved_label(has_video, has_audio, has_notes)
@@ -165,7 +155,7 @@ priv fn annot_handle_failure_rt(
         rt.phase = .Cancelling
         rt.discard_on_finish = true
         rt.pending_stop = false
-        rt.pcm_16k = []
+        rt.audio = AnnotAudioTrack {}
         rt.strokes_tsv = ""
         .DeferredRemove
     }

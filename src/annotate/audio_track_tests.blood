@@ -1,0 +1,174 @@
+/// Annotate audio track tests: no microphone, synthetic 16 kHz taps, in-memory files unless noted.
+namespace hex
+
+priv const AAT_START_NS: u64 = 1_000_000_000
+priv const AAT_FINAL: str = "/cap/audio.wav"
+
+priv fn aat_track(max_samples: u64) -> AnnotAudioTrack needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/cap")?
+    AnnotAudioTrack { path: "/cap/audio.wav.partial", max_samples }
+}
+
+/// Delivers `ms` of constant audio that ends `end_ms` into the capture.
+priv fn aat_push(mut tr: AnnotAudioTrack, end_ms: u64, ms: u64, level: f32) needs { std.sys.Fs } {
+    let tap = Vec.filled<f32>(ms * 16, level)
+    tr.push(AAT_START_NS, AAT_START_NS + end_ms * 1_000_000, tap.view_of())
+}
+
+priv fn aat_read(path: str, from: u64, count: u64) -> Vec<f32> needs { std.sys.Fs } {
+    let .Ok(hdr) = wav_inspect_file(path, 0) else { return [] }
+    let .Ok(pcm) = wav_read_mono_f32_range(path, hdr, from, count) else { return [] }
+    pcm
+}
+
+priv fn aat_frames(path: str) -> u64 needs { std.sys.Fs } {
+    match wav_inspect_file(path, 0) {
+        .Ok(hdr) => hdr.frames
+        .Err(_) => 0
+    }
+}
+
+// The capture that lost its words at 10:02: 2_914 ms of lead, then 24:29 of microphone. On a real
+// file system because the file passes 40 MB.
+test "annot audio: a 1469.861 s capture keeps and reads back its audio to the end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bh-annot-long-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${tmp.path()}/audio.wav.partial"
+        let tr = AnnotAudioTrack { path: path.clone() }
+        let duration_ms: u64 = 1_469_861
+        let tap: Vec<f32> = Vec.with_capacity(1_600)
+        for i in 0..1_600u64 { tap.push(if i % 2 == 0 { 0.1 } else { -0.1 }) }
+        let end_ms: u64 = 3_014
+        let most_held: u64 = 0
+        while end_ms <= duration_ms {
+            tr.push(AAT_START_NS, AAT_START_NS + end_ms * 1_000_000, tap.view_of())
+            most_held = std.num.max(most_held, tr.pending.len())
+            end_ms += 100
+        }
+        let last_ms = end_ms - 100
+        assert tr.flush()
+        assert tr.lead == 2_914 * 16 && tr.committed == last_ms * 16
+        assert annot_audio_stopped_ms(tr, duration_ms) == 0
+        assert most_held <= ANNOT_AUDIO_FLUSH_SAMPLES
+        assert aat_frames(path) == last_ms * 16
+        // Pieces tile the whole track, far past the old 600 s end, and the last one has sound.
+        let cap: u64 = 448_000
+        let at = tr.lead
+        let pieces: u64 = 0
+        while at < tr.committed {
+            let .Some(piece) = annot_read_piece(path, at, tr.committed, cap) else { break }
+            assert piece.pcm.len() == piece.end - at && piece.pcm.len() <= cap
+            at = piece.end
+            pieces += 1
+        }
+        assert at == tr.committed && pieces >= 52
+    }
+}
+
+test "annot audio: a microphone that comes back keeps its place on the clock" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let tr = aat_track(ANNOT_MAX_AUDIO_SAMPLES)?
+        for i in 1..=10u64 { aat_push(mut tr, 500 + i * 100, 100, 0.5) }
+        // Away from 1_500 to 5_000 ms, then back.
+        for i in 1..=10u64 { aat_push(mut tr, 5_000 + i * 100, 100, 0.25) }
+        assert tr.flush()
+        assert tr.lead == 8_000 && tr.committed == 96_000 && tr.stopped_at_ms == 0
+        assert annot_audio_stopped_ms(tr, 6_100) == 0
+        let pcm = aat_read(tr.path, 0, 96_000)
+        assert pcm.len() == 96_000
+        assert pcm[7_999] == 0.0 && pcm[8_000] > 0.49 && pcm[23_999] > 0.49
+        assert pcm[24_000] == 0.0 && pcm[79_999] == 0.0
+        assert pcm[80_000] > 0.24 && pcm[80_000] < 0.26 && pcm[95_999] > 0.24
+        // It never comes back: the end is reported where the sound ended.
+        assert annot_audio_stopped_ms(tr, 60_000) == 6_000
+    }
+}
+
+test "annot audio: jitter and a draining backlog are not gaps" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let tr = aat_track(ANNOT_MAX_AUDIO_SAMPLES)?
+        aat_push(mut tr, 100, 100, 0.5)
+        // 150 ms late: under the threshold.
+        aat_push(mut tr, 350, 100, 0.5)
+        assert tr.position() == 3_200
+        // After a 4 s stall the ring drains 1.3 s per tick: nothing was lost, so nothing is padded.
+        aat_push(mut tr, 4_200, 1_300, 0.5)
+        aat_push(mut tr, 4_210, 1_300, 0.5)
+        aat_push(mut tr, 4_220, 1_300, 0.5)
+        aat_push(mut tr, 4_230, 130, 0.5)
+        assert tr.position() == (200 + 3_900 + 130) * 16
+        // Small losses do not add up unnoticed: once 200 ms is missing the clock is restored.
+        aat_push(mut tr, 4_430, 10, 0.5)
+        aat_push(mut tr, 4_640, 10, 0.5)
+        assert tr.position() == 4_640 * 16
+    }
+}
+
+test "annot audio: the length limit and a failed write keep what was recorded" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let tr = aat_track(16_000)?
+        for i in 1..=12u64 { aat_push(mut tr, i * 100, 100, 0.5) }
+        assert tr.stopped_at_ms == 1_000 && !tr.failed && tr.committed == 16_000
+        assert annot_audio_stopped_ms(tr, 5_000) == 1_000
+        assert aat_frames(tr.path) == 16_000
+        std.sys.Fs.remove(tr.path)?
+
+        let broken = aat_track(ANNOT_MAX_AUDIO_SAMPLES)?
+        for i in 1..=11u64 { aat_push(mut broken, i * 100, 100, 0.5) }
+        let kept = broken.committed
+        assert kept == 17_600
+        std.sys.Fs.remove(broken.path)?
+        for i in 12..=30u64 { aat_push(mut broken, i * 100, 100, 0.5) }
+        assert broken.failed && broken.committed == kept && broken.stopped_at_ms == 1_100 && broken.pending.len() == 0
+
+        let nowhere = AnnotAudioTrack { path: "/missing/audio.wav.partial" }
+        aat_push(mut nowhere, 100, 100, 0.5)
+        assert nowhere.failed && nowhere.committed == 0 && nowhere.stopped_at_ms == 1
+        assert nowhere.publish(AAT_FINAL) is .Empty
+    }
+}
+
+test "annot audio: publishing names audio.wav last and drops a sliver" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let tr = aat_track(ANNOT_MAX_AUDIO_SAMPLES)?
+        for i in 1..=3u64 { aat_push(mut tr, 10 + i * 100, 100, 0.5) }
+        assert std.sys.Fs.exists(tr.path)? && !std.sys.Fs.exists(AAT_FINAL)?
+        // A name that cannot be given leaves the audio where it is, and says so.
+        assert tr.publish("/missing/audio.wav") is .Failed && std.sys.Fs.exists("/cap/audio.wav.partial")?
+        assert tr.publish(AAT_FINAL) is .Yes
+        assert !std.sys.Fs.exists(tr.path)? && aat_frames(AAT_FINAL) == 310 * 16
+        std.sys.Fs.remove(AAT_FINAL)?
+
+        let sliver = aat_track(ANNOT_MAX_AUDIO_SAMPLES)?
+        aat_push(mut sliver, 500, 50, 0.5)
+        assert sliver.publish(AAT_FINAL) is .Empty
+        assert !std.sys.Fs.exists(sliver.path)? && !std.sys.Fs.exists(AAT_FINAL)?
+        let unused = aat_track(ANNOT_MAX_AUDIO_SAMPLES)?
+        assert unused.publish(AAT_FINAL) is .Empty
+    }
+}
+
+test "annot audio: silent pieces are skipped without losing their time" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let tr = aat_track(ANNOT_MAX_AUDIO_SAMPLES)?
+        aat_push(mut tr, 100, 100, 0.5)
+        // The microphone returns 9.9 s later.
+        let tone: Vec<f32> = Vec.with_capacity(1_600)
+        for i in 0..1_600u64 { tone.push(if i % 2 == 0 { 0.5 } else { -0.5 }) }
+        tr.push(AAT_START_NS, AAT_START_NS + 10_100 * 1_000_000, tone.view_of())
+        assert tr.flush() && tr.committed == 161_600
+        let .Some(gap) = annot_read_piece(tr.path, 1_600, tr.committed, 64_000) else {
+            assert false
+            return
+        }
+        assert gap.pcm.len() == 0 && gap.end > 1_600 && gap.end <= 65_600
+        let .Some(tail) = annot_read_piece(tr.path, 150_000, tr.committed, 64_000) else {
+            assert false
+            return
+        }
+        assert tail.end == tr.committed && tail.pcm.len() == 11_600
+        assert annot_read_piece(tr.path, tr.committed, tr.committed, 64_000) is .None
+        assert annot_read_piece("/cap/none.wav", 0, 16_000, 64_000) is .None
+    }
+}

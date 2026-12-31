@@ -173,12 +173,12 @@ priv fn aact_find_session_dir(sessions: [OpenCodeSession], session_id: str) -> s
     ""
 }
 
-priv fn aact_push_sent_capsule(sent: AnnotSentState, ctx: RouteInput, home_dir: str, undo_ms: u64) needs { hex.host.StatusHost } {
+priv fn aact_push_sent_capsule(sent: AnnotSentState, loss: str, ctx: RouteInput, home_dir: str, undo_ms: u64) needs { hex.host.StatusHost } {
     let scope = router_scope_label(ctx, home_dir)
     let has_any = sent.scopes.len() > 0 || scope.len() > 0
     let always_state: u64 = if !has_any { 0u64 } else if sent.always_saved { 2u64 } else { 1u64 }
     let tsv = annot_format_capsule_sent_tsv(sent, scope, router_scope_kind_slug(ctx, home_dir), undo_ms, always_state)
-    host_annot_capsule_set_result(HostAnnotResult { kind: 4u64, title: "Sent to ${sent.title}", sessions_tsv: tsv })
+    host_annot_capsule_set_result(HostAnnotResult { kind: 4u64, title: annot_sent_card_title(sent.title, loss), sessions_tsv: tsv })
 }
 
 priv fn aact_init_sent_options(
@@ -297,7 +297,7 @@ priv fn aact_on_capsule_delivered(
     }
     app.annot.result_open = true
     app.annot.result_ctx = aact_clone_ctx(ctx)
-    aact_push_sent_capsule(sent, ctx, app.settings.home_dir, undo_ms)
+    aact_push_sent_capsule(sent, app.annot.result_loss, ctx, app.settings.home_dir, undo_ms)
     app.annot.sent = move sent
 }
 
@@ -329,7 +329,7 @@ priv fn aact_save_explicit_always(mut app: LiveRuntime, scope_idx: u64, dest_idx
         app.annot.sent.saved_pattern = sc.key.clone()
         app.annot.sent.expires_at_ms = now_ms + ANNOT_SENT_SAFETY_MS
         let left = if app.annot.sent.undo_until_ms > now_ms { app.annot.sent.undo_until_ms - now_ms } else { 0u64 }
-        aact_push_sent_capsule(app.annot.sent, app.annot.result_ctx, app.settings.home_dir, left)
+        aact_push_sent_capsule(app.annot.sent, app.annot.result_loss, app.annot.result_ctx, app.settings.home_dir, left)
         app.history.status_note = "Always sending ${sc.label} to ${ds.label}"
         app.history.dirty = true
     } else {
@@ -360,7 +360,7 @@ priv fn aact_remove_post_send_always(mut app: LiveRuntime, now_ms: u64)
         app.annot.sent.saved_dest_idx = 0u64
         app.annot.sent.expires_at_ms = now_ms + ANNOT_SENT_SAFETY_MS
         let left = if app.annot.sent.undo_until_ms > now_ms { app.annot.sent.undo_until_ms - now_ms } else { 0u64 }
-        aact_push_sent_capsule(app.annot.sent, app.annot.result_ctx, app.settings.home_dir, left)
+        aact_push_sent_capsule(app.annot.sent, app.annot.result_loss, app.annot.result_ctx, app.settings.home_dir, left)
         app.history.status_note = "Removed routing rule for ${lbl}"
         app.history.dirty = true
     } else {
@@ -388,7 +388,7 @@ priv fn aact_save_post_send_always(mut app: LiveRuntime, now_ms: u64)
         app.annot.sent.always_saved = true
         app.annot.sent.expires_at_ms = now_ms + ANNOT_SENT_SAFETY_MS
         let left = if app.annot.sent.undo_until_ms > now_ms { app.annot.sent.undo_until_ms - now_ms } else { 0u64 }
-        aact_push_sent_capsule(app.annot.sent, ctx, app.settings.home_dir, left)
+        aact_push_sent_capsule(app.annot.sent, app.annot.result_loss, ctx, app.settings.home_dir, left)
     }
     app.history.status_note = if ok { "Always sending ${scope} to ${title}" } else { "Could not save routing rule for ${scope}" }
     app.history.dirty = true
@@ -745,6 +745,7 @@ test "Undo repick keeps the saved capture and blocks auto-resend" {
         result_open: true,
         result_bundle_dir: "/tmp/cap.hexannotation",
         result_snippet: "Fix the button",
+        result_loss: "audio cut short",
         result_sessions: [OpenCodeSession { id: "ses_1", title: "Docs" }],
         result_probe_tok: 7,
         result_fetch_tok: 8,
@@ -757,4 +758,8 @@ test "Undo repick keeps the saved capture and blocks auto-resend" {
     assert rt.result_bundle_dir == "/tmp/cap.hexannotation" && rt.result_sessions.len() == 1
     let empty = LiveAnnotRuntime {}
     assert !aact_prepare_repick(mut empty)
+    // The repicked Sent card still names what was lost; the next capture starts clean.
+    assert rt.result_loss == "audio cut short"
+    aact_clear_result(mut rt)
+    assert rt.result_loss == ""
 }

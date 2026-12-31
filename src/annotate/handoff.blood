@@ -209,6 +209,9 @@ priv fn annot_render_summary_md(a: Annotation, dir_label: str) -> str {
     if a.audio_stopped_at_ms > 0 {
         out.push("Audio stopped at ${annot_format_length(a.audio_stopped_at_ms)}; the rest of this capture has no audio.\n")
     }
+    if a.transcript_missing.len() > 0 {
+        out.push("Transcript is incomplete: ${ahf_header_value(a.transcript_missing, 512)} could not be transcribed.\n")
+    }
     if a.autocrop is .Some(crop) { out.push("Cropped to: ${ahf_box_text(crop)}\n") }
     let event_order: Vec<u64> = []
     for i in 0..a.events.len() {
